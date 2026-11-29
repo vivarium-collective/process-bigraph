@@ -2621,6 +2621,83 @@ def test_ray_protocol_address_batches_per_tick(core):
             _ray.shutdown()
 
 
+def test_ray_batch_actor_spread_is_default_and_opt_outable(monkeypatch):
+    """SPREAD is applied to the shard actor class by default (the #246 fix), and
+    ``PROCESS_BIGRAPH_RAY_SPREAD=0`` restores bare placement for callers who want
+    packing. Structural only -- no cluster; the placement effect itself is the
+    slow test below. Builds the actor class directly (``@ray.remote`` wrapping
+    needs ray importable, not a running cluster)."""
+    pytest.importorskip("ray")
+    from process_bigraph.protocols import ray as _raymod
+
+    def _strategy_under(env_value):
+        if env_value is None:
+            monkeypatch.delenv("PROCESS_BIGRAPH_RAY_SPREAD", raising=False)
+        else:
+            monkeypatch.setenv("PROCESS_BIGRAPH_RAY_SPREAD", env_value)
+        _raymod._BatchActorClass = None            # force a rebuild under this env
+        try:
+            cls = _raymod._batch_actor_class()
+            return (cls._default_options or {}).get("scheduling_strategy")
+        finally:
+            _raymod._BatchActorClass = None        # don't leak a pinned class to other tests
+
+    assert _strategy_under(None) == "SPREAD"        # default: on
+    assert _strategy_under("1") == "SPREAD"
+    assert _strategy_under("0") is None             # opt-out: bare placement
+
+
+@pytest.mark.slow
+def test_ray_shard_actors_spread_across_worker_nodes():
+    """Shard actors request no Ray resources, so without a placement hint Ray's
+    default policy has no load signal and piles about twice the fair share onto
+    one node. On a real multi-node cluster (CPU-less head + 3 workers) the
+    busiest worker must hold at most ceil(N/3) + 2 of N shards.
+
+    Falsified by dropping ``scheduling_strategy="SPREAD"`` from the shard actor
+    class, but only probabilistically: placement of the unpatched class is
+    random, and a simulation of the observed placement model has it pass this
+    bound about 4% of the time at N=48 (so the test fails on unpatched code
+    about 96% of runs; the final structural assertion also fails unpatched but is no
+    evidence that the effect works). The ``len(counts)`` assertion is a sanity check only:
+    it holds unpatched too (a CPU-less head gets no shards either way)."""
+    pytest.importorskip("ray")
+    import math
+    import ray as _ray
+    from ray.cluster_utils import Cluster
+    from process_bigraph.protocols.ray import (
+        RayProtocolRuntime, _batch_actor_class, register_process_class,
+        shutdown_all_runtimes,
+    )
+
+    n_shards, n_workers = 48, 3
+    small_store = 100 * 1024 * 1024
+    cluster = Cluster(initialize_head=True,
+                      head_node_args={"num_cpus": 0, "object_store_memory": small_store})
+    try:
+        for _ in range(n_workers):
+            cluster.add_node(num_cpus=4, object_store_memory=small_store)
+        cluster.wait_for_nodes(n_workers + 1)
+        register_process_class("IncreaseProcess", IncreaseProcess)
+        runtime = RayProtocolRuntime(n_shards_default=n_shards, ray_address=cluster.address)
+        pool = runtime._pool_for("IncreaseProcess", {})
+        nodes = _ray.get([
+            a.__ray_call__.remote(lambda self: _ray.get_runtime_context().get_node_id())
+            for a in pool.actors])
+        counts = {n: nodes.count(n) for n in set(nodes)}
+        assert len(nodes) == n_shards
+        assert len(counts) == n_workers, f"shards must run on the worker nodes only: {counts}"  # sanity only
+        assert max(counts.values()) <= math.ceil(n_shards / n_workers) + 2, counts
+        # Structural companion to the placement check above (not evidence that it works).
+        # ``.get`` tolerates Ray reshaping the internal options dict across versions.
+        assert (_batch_actor_class()._default_options or {}).get("scheduling_strategy") == "SPREAD"
+    finally:
+        shutdown_all_runtimes()
+        if _ray.is_initialized():
+            _ray.shutdown()
+        cluster.shutdown()
+
+
 @pytest.mark.slow
 def test_rest_server_initialize_inputs_outputs_update(core):
     """Smoke-test the in-process REST server (no socket): initialize a process,
@@ -4238,6 +4315,540 @@ def test_the_scheduler_sees_a_round_tripped_priority():
         for path, meta in sim.step_dependencies.items()}
     assert priorities['high'] == 9.0
     assert priorities['low'] == 1.0
+
+
+def test_step_cycle_is_rejected_at_build(core):
+    """Two zero-time Steps wired in a cycle (step a reads what step b writes,
+    step b reads what step a writes) must be rejected at Composite build time
+    with a clear error naming the cycle — not accepted silently and run in a
+    hash-seed-dependent order. See process-bigraph paper Supplement 1, 3.8.4:
+    "Cycles are disallowed, ensuring deterministic zero-time DAG evaluation."
+    Regression for issue #233.
+    """
+    class AddOne(Step):
+        def inputs(self):
+            return {'x': 'float'}
+        def outputs(self):
+            return {'y': 'overwrite[float]'}
+        def update(self, state):
+            return {'y': state['x'] + 1.0}
+
+    class Double(Step):
+        def inputs(self):
+            return {'y': 'float'}
+        def outputs(self):
+            return {'x': 'overwrite[float]'}
+        def update(self, state):
+            return {'x': state['y'] * 2.0}
+
+    core.register_link('AddOne', AddOne)
+    core.register_link('Double', Double)
+
+    document = {
+        'x': 1.0,
+        'y': 0.0,
+        'a': {'_type': 'step', 'address': 'local:AddOne',
+              'inputs': {'x': ['x']}, 'outputs': {'y': ['y']}},
+        'b': {'_type': 'step', 'address': 'local:Double',
+              'inputs': {'y': ['y']}, 'outputs': {'x': ['x']}},
+    }
+
+    with pytest.raises(ValueError) as excinfo:
+        Composite({'state': document}, core=core)
+
+    message = str(excinfo.value)
+    assert 'cycle' in message.lower()
+    # names both steps involved in the loop
+    assert 'a' in message and 'b' in message
+
+
+def test_valid_step_dag_builds_and_orders(core):
+    """The legitimate case — a non-cyclic chain of Steps (a -> b -> c) — must
+    still build without error and execute in dependency order. Guards against
+    the cycle check being over-eager. Companion to the #233 regression."""
+    execution_log = []
+
+    class Relay(Step):
+        config_schema = {'name': 'string'}
+        def inputs(self):
+            return {'in_val': 'float'}
+        def outputs(self):
+            return {'out_val': 'float'}
+        def update(self, state):
+            execution_log.append(self.config['name'])
+            return {'out_val': state.get('in_val', 0.0) + 1.0}
+
+    core.register_link('Relay', Relay)
+
+    composite = Composite({'state': {
+        'x': 1.0, 'y': 0.0, 'z': 0.0, 'w': 0.0,
+        'a': {'_type': 'step', 'address': 'local:Relay', 'config': {'name': 'a'},
+              'inputs': {'in_val': ['x']}, 'outputs': {'out_val': ['y']}},
+        'b': {'_type': 'step', 'address': 'local:Relay', 'config': {'name': 'b'},
+              'inputs': {'in_val': ['y']}, 'outputs': {'out_val': ['z']}},
+        'c': {'_type': 'step', 'address': 'local:Relay', 'config': {'name': 'c'},
+              'inputs': {'in_val': ['z']}, 'outputs': {'out_val': ['w']}},
+    }}, core=core)
+    composite.run(0.0)
+
+    assert execution_log == ['a', 'b', 'c']
+    assert composite.state['w'] == 4.0
+
+
+def test_steps_sharing_an_accumulator_path_are_not_a_cycle(core):
+    """Two Steps that both read AND write the same path (a shared accumulator)
+    are self-loops, scheduled together in one layer — not a stalling cycle —
+    and must still build. This is the pattern exercised by
+    ``test_the_scheduler_sees_a_round_tripped_priority``; the #233 cycle check
+    must not reject it."""
+    class Marker(Step):
+        config_schema = {'name': 'string'}
+        def inputs(self):
+            return {'seen': 'list'}
+        def outputs(self):
+            return {'seen': 'list'}
+        def update(self, state):
+            return {'seen': state['seen'] + [self.config['name']]}
+
+    core.register_link('Marker', Marker)
+
+    document = {
+        'low': {'_type': 'step', 'address': 'local:Marker',
+                'config': {'name': 'low'}, 'priority': 1.0,
+                'inputs': {'seen': ['seen']}, 'outputs': {'seen': ['seen']}},
+        'high': {'_type': 'step', 'address': 'local:Marker',
+                 'config': {'name': 'high'}, 'priority': 9.0,
+                 'inputs': {'seen': ['seen']}, 'outputs': {'seen': ['seen']}},
+        'seen': []}
+
+    # must not raise
+    Composite({'state': document}, core=core)
+
+
+def test_sibling_steps_restructuring_a_shared_map_are_not_a_cycle(core):
+    """Two sibling Steps that each read their OWN member of a shared map and
+    write the whole parent map via ``['..']`` (the canonical division / map
+    _add/_remove shape) must NOT be flagged as a step cycle.
+
+    The cycle guard builds edges by path containment: each step's output
+    (the parent map) is an *ancestor* of the other step's member input, so a
+    naive containment check makes the two peers look mutually dependent. But
+    neither step reads what the other writes — their _add/_remove on distinct
+    member keys commute — so there is no real ordering dependency and no
+    non-determinism. Regression for the process-bigraph 1.9.0 guard rejecting
+    the v2ecoli division shape."""
+    class MemberReader(Step):
+        config_schema = {'name': 'string'}
+        def inputs(self):
+            return {'mass': 'float'}
+        def outputs(self):
+            return {'agents': {'_type': 'map', '_value': 'node'}}
+        def update(self, state):
+            return {}
+
+    core.register_link('MemberReader', MemberReader)
+
+    def member(name):
+        return {'mass': 1.0,
+                'div': {'_type': 'step', 'address': 'local:MemberReader',
+                        'config': {'name': name},
+                        'inputs': {'mass': ['mass']},
+                        'outputs': {'agents': ['..']}}}
+
+    document = {'agents': {'00': member('00'), '01': member('01')}}
+
+    # must not raise: the two div steps restructure the shared parent map but
+    # do not consume each other's output.
+    Composite({'state': document}, core=core)
+
+
+def test_structural_node_output_is_not_a_producer_of_member_leaves(core):
+    """A step whose output is a structural ``_add``/``_remove`` of a node /
+    map-of-node port (e.g. division replacing the ``agents`` map) must NOT be
+    treated as a producer of the data leaves that currently live under that
+    port. Otherwise a peer step that genuinely reads/writes one of those
+    leaves (e.g. an allocator on ``listeners/atp``) is flagged as mutually
+    dependent and the build raises a FALSE ``step dependency cycle``.
+
+    Regression for process-bigraph #248: the exact-leaf case #243's
+    container-restructure-peer skip did not cover — the consumer reads/writes a
+    deeper leaf the structural step never touches (and reads a *container* the
+    allocator writes a leaf under, so the self-loop skip misses it too)."""
+    class Divider(Step):
+        """Structurally replaces the agents map; reads the agent's listeners
+        container (never its internal leaves)."""
+        config_schema = {}
+        def inputs(self):
+            return {'listeners': 'tree'}
+        def outputs(self):
+            return {'agents': {'_type': 'map', '_value': 'node'}}
+        def update(self, state):
+            return {}
+
+    class Allocator(Step):
+        """Genuinely reads AND writes a deep leaf, ``listeners/atp``."""
+        config_schema = {}
+        def inputs(self):
+            return {'atp': 'integer'}
+        def outputs(self):
+            return {'atp': 'integer'}
+        def update(self, state):
+            return {'atp': state['atp']}
+
+    core.register_link('Divider', Divider)
+    core.register_link('Allocator', Allocator)
+
+    document = {'agents': {'0': {
+        'listeners': {'atp': 5},
+        'division': {'_type': 'step', 'address': 'local:Divider',
+                     'inputs': {'listeners': ['listeners']},
+                     'outputs': {'agents': ['..']}},
+        'allocator_2': {'_type': 'step', 'address': 'local:Allocator',
+                        'inputs': {'atp': ['listeners', 'atp']},
+                        'outputs': {'atp': ['listeners', 'atp']}},
+    }}}
+
+    # must not raise: the structural agents restructure is not a producer of
+    # agents/0/listeners/atp, so there is no cycle with the allocator.
+    Composite({'state': document}, core=core)
+
+
+def test_output_wired_but_not_declared_is_not_a_producer(core):
+    """A1: a store wired as a step's output but absent from its outputs()
+    interface is inflation, not a real write — the step must not be registered
+    as its producer.
+
+    The undeclared store 'x' here is NOT also an input, so the pre-existing
+    self-loop skip (which only cancels stores a step also reads) cannot catch
+    it — only A1's interface narrowing removes it. The genuinely-declared,
+    write-only 'w' must still produce."""
+    class ReaderWriter(Step):
+        def inputs(self):
+            return {'r': 'float'}
+        def outputs(self):
+            return {'w': 'float'}
+        def update(self, state):
+            return {'w': state['r']}
+
+    core.register_link('ReaderWriter', ReaderWriter)
+    document = {
+        'rw': {'_type': 'step', 'address': 'local:ReaderWriter', 'priority': 1.0,
+               'inputs': {'r': ['r']},
+               'outputs': {'w': ['w'], 'x': ['x']}},   # 'x' wired out, undeclared = inflation
+        'r': 1.0, 'w': 0.0, 'x': 0.0}
+    sim = Composite({'state': document}, core=core)
+    # 'x' is wired-out but undeclared and not read -> A1 drops it as a producer
+    assert ('rw',) not in sim.node_dependencies.get(('x',), {}).get('before', set())
+    # 'w' is genuinely declared + write-only -> still a producer
+    assert ('rw',) in sim.node_dependencies.get(('w',), {}).get('before', set())
+
+
+def test_genuine_output_still_produces(core):
+    """A1 must only REMOVE false edges: a store a step genuinely writes and
+    does not read must still register the step as its producer."""
+    class Writer(Step):
+        def inputs(self):
+            return {'src': 'float'}
+        def outputs(self):
+            return {'dst': 'float'}
+        def update(self, state):
+            return {'dst': state['src']}
+
+    core.register_link('Writer', Writer)
+    document = {
+        'wr': {'_type': 'step', 'address': 'local:Writer', 'priority': 1.0,
+               'inputs': {'src': ['src']}, 'outputs': {'dst': ['dst']}},
+        'src': 2.0, 'dst': 0.0}
+    sim = Composite({'state': document}, core=core)
+    assert ('wr',) in sim.node_dependencies.get(('dst',), {}).get('before', set())
+
+
+def test_dep_outputs_override_bypasses_narrowing(core):
+    """`_dep_outputs`, when present, is the explicit dependency-output override
+    and must be used verbatim — A1 must not re-narrow it.
+
+    `_dep_outputs` is stripped by StepLink schema realization, so it never
+    survives a ``Composite(document)`` build; it reaches ``build_step_network``
+    only when the scheduler itself populates it. Exercise the override path
+    directly on a hand-built steps dict (the unit the override lives in)."""
+    from process_bigraph.scheduling import build_step_network
+
+    class OnlyW(Step):
+        def inputs(self):
+            return {'w': 'float'}
+        def outputs(self):
+            return {'w': 'float'}
+        def update(self, state):
+            return {'w': state['w'] + 1.0}
+
+    inst = OnlyW({}, core)
+    steps = {
+        ('ow',): {'instance': inst, 'priority': 1.0,
+                  'inputs': {'w': ['w']}, 'outputs': {'w': ['w']},
+                  '_dep_outputs': {'extra': ['extra']}},  # override -> a different store
+    }
+    _ancestors, nodes = build_step_network(steps)
+    # override honored verbatim: 'extra' is produced, declared 'w' is not
+    assert ('ow',) in nodes.get(('extra',), {}).get('before', set())
+    assert ('ow',) not in nodes.get(('w',), {}).get('before', set())
+
+
+def test_empty_output_schema_narrows_to_nothing(core):
+    """A step whose outputs() is an explicit empty ``{}`` declares no writes:
+    any wired output is inflation and must not produce.
+
+    This exercises A1's absent-vs-empty distinction — an EMPTY outputs schema
+    narrows the wired outputs to nothing (it does NOT fall back to the raw
+    wiring). (A truly ABSENT 'outputs' key is impossible: ``assert_interface``
+    requires exactly {inputs, outputs} and link realization rejects it earlier,
+    so there is no reachable "missing outputs key" case to fall back from.)"""
+    class NoWrites(Step):
+        def inputs(self):
+            return {'a': 'float'}
+        def outputs(self):
+            return {}
+        def update(self, state):
+            return {}
+    core.register_link('NoWrites', NoWrites)
+    document = {
+        'nw': {'_type': 'step', 'address': 'local:NoWrites', 'priority': 1.0,
+               'inputs': {'a': ['a']}, 'outputs': {'b': ['b']}},  # 'b' wired, undeclared
+        'a': 0.0, 'b': 0.0}
+    sim = Composite({'state': document}, core=core)
+    assert ('nw',) not in sim.node_dependencies.get(('b',), {}).get('before', set())
+
+
+def test_triggered_step_inout_store_is_not_a_producer(core):
+    """A2: a store a step both reads and writes must not be a cross-step
+    producer even when triggers() narrowed its edge-creating inputs so that
+    the store is absent from input_paths."""
+    class Triggered(Step):
+        def inputs(self):
+            return {'trig': 'float', 'acc': 'list'}   # reads trig AND acc
+        def triggers(self):
+            return {'trig': 'float'}                   # only trig makes edges
+        def outputs(self):
+            return {'acc': 'list'}                     # read-modify-writes acc
+        def update(self, state):
+            return {'acc': state['acc'] + [state['trig']]}
+
+    core.register_link('Triggered', Triggered)
+    document = {
+        't': {'_type': 'step', 'address': 'local:Triggered', 'priority': 1.0,
+              'inputs': {'trig': ['trig'], 'acc': ['acc']},
+              'outputs': {'acc': ['acc']}},
+        'trig': 0.0, 'acc': []}
+    sim = Composite({'state': document}, core=core)
+    # acc is inout: NOT produced (even though acc is not in the trigger-narrowed
+    # input_paths), so a peer reading acc won't falsely depend on this step.
+    assert ('t',) not in sim.node_dependencies.get(('acc',), {}).get('before', set())
+
+
+def test_two_steps_sharing_an_inout_store_do_not_form_a_false_cycle(core):
+    """End-to-end: step A reads shared 's' + writes 'p'; step B reads 'p' +
+    writes shared 's' (inout). Under the old wiring both looked like producers
+    of 's', forming A<->B. With A1+A2 neither produces 's', so no cycle."""
+    class A(Step):
+        def inputs(self):
+            return {'s': 'float', 'p': 'float'}
+        def outputs(self):
+            return {'p': 'float', 's': 'float'}   # s is inout (reads s)
+        def update(self, state):
+            return {'p': state['s'], 's': state['s']}
+    class B(Step):
+        def inputs(self):
+            return {'p': 'float', 's': 'float'}
+        def outputs(self):
+            return {'s': 'float', 'p': 'float'}   # p is inout (reads p)
+        def update(self, state):
+            return {'s': state['p'], 'p': state['p']}
+    core.register_link('A', A)
+    core.register_link('B', B)
+    document = {
+        'a': {'_type': 'step', 'address': 'local:A', 'priority': 1.0,
+              'inputs': {'s': ['s'], 'p': ['p']}, 'outputs': {'p': ['p'], 's': ['s']}},
+        'b': {'_type': 'step', 'address': 'local:B', 'priority': 2.0,
+              'inputs': {'p': ['p'], 's': ['s']}, 'outputs': {'s': ['s'], 'p': ['p']}},
+        's': 0.0, 'p': 0.0}
+    # must build without the cycle check rejecting it
+    Composite({'state': document}, core=core)
+
+
+def test_division_shaped_step_has_no_data_producers(core):
+    """A2 + structural: a division-shaped step (outputs() == inputs() + a
+    node/map-of-node port) registers no data-port producers; only the node
+    port is structural."""
+    class Divider(Step):
+        def inputs(self):
+            return {'bulk': 'float', 'agents': {'_type': 'map', '_value': 'node'}}
+        def outputs(self):
+            return {'bulk': 'float', 'agents': {'_type': 'map', '_value': 'node'}}
+        def update(self, state):
+            return {}
+    core.register_link('Divider', Divider)
+    document = {
+        'd': {'_type': 'step', 'address': 'local:Divider', 'priority': 1.0,
+              'inputs': {'bulk': ['bulk'], 'agents': ['agents']},
+              'outputs': {'bulk': ['bulk'], 'agents': ['agents']}},
+        'bulk': 0.0, 'agents': {}}
+    sim = Composite({'state': document}, core=core)
+    # bulk is inout -> not produced
+    assert ('d',) not in sim.node_dependencies.get(('bulk',), {}).get('before', set())
+
+
+def test_a1_keeps_framework_flow_output_port(core):
+    """A1 narrows wired outputs to the outputs() interface, but framework-
+    injected ports (e.g. wire_step_layers' `_flow_out` layer token) are NOT in
+    interface() and MUST survive narrowing — otherwise the inter-layer ordering
+    edge the token exists to create is silently dropped."""
+    from process_bigraph.scheduling import build_step_network
+    class Prod(Step):
+        def inputs(self):
+            return {}
+        def outputs(self):
+            return {'out': 'float'}
+        def update(self, state):
+            return {'out': 1.0}
+    inst = Prod({}, core)
+    steps = {
+        ('p',): {'instance': inst, 'priority': 1.0,
+                 'inputs': {},
+                 # framework-injected flow-token output (wire_step_layers:194),
+                 # whose port key '_flow_out' is absent from outputs()
+                 'outputs': {'out': ['a'], '_flow_out': ['_flow', 'layer_0']}},
+    }
+    _ancestors, nodes = build_step_network(steps)
+    # the framework flow-token leaf must still have 'p' registered as producer
+    assert ('p',) in nodes.get(('_flow', 'layer_0'), {}).get('before', set())
+    # and the genuine data output 'a' too
+    assert ('p',) in nodes.get(('a',), {}).get('before', set())
+
+
+def test_inout_container_writer_does_not_propagate_to_child_leaves(core):
+    """A3: container-propagation pass must honour A2's read-modify-write rule.
+
+    A step that reads AND writes a whole container (inout) — e.g. `division`
+    wiring `unique: ['unique']` on both sides — is an accumulator, not a fresh
+    producer. A2 already drops its DIRECT producer edge on the container, but
+    the step's `output_paths` still lists the container, so the second pass
+    re-derives it as a producer of every CHILD leaf a peer reads and re-leaks
+    the exact false edge A2 removed. The fix extends A2 into the pass: an inout
+    producer does not propagate down to children.
+    """
+    from process_bigraph.scheduling import build_step_network
+
+    class Divider(Step):
+        def inputs(self):
+            return {'u': {'_type': 'map', '_value': 'float'}}
+        def outputs(self):
+            return {'u': {'_type': 'map', '_value': 'float'}}
+        def update(self, state):
+            return {}
+
+    class Reader(Step):
+        def inputs(self):
+            return {'x': 'float'}
+        def outputs(self):
+            return {'y': 'float'}
+        def update(self, state):
+            return {'y': state['x']}
+
+    core.register_link('Divider', Divider)
+    core.register_link('Reader', Reader)
+    steps = {
+        ('d',): {'instance': Divider({}, core), 'priority': 1.0,
+                 'inputs': {'u': ['U']},            # reads whole container U
+                 'outputs': {'u': ['U']}},           # writes whole U (inout)
+        ('c',): {'instance': Reader({}, core), 'priority': 2.0,
+                 'inputs': {'x': ['U', 'x']},        # reads child leaf U/x
+                 'outputs': {'y': ['y']}},
+    }
+    _ancestors, nodes = build_step_network(steps)
+    # the inout writer must NOT be a producer of the child leaf
+    assert ('d',) not in nodes.get(('U', 'x'), {}).get('before', set())
+
+
+def test_genuine_container_writer_still_propagates_to_child_leaves(core):
+    """A3 is selective: a genuine NON-inout whole-container writer (writes U but
+    does not read it) still propagates to a child leaf a peer reads — the pass's
+    real purpose (opaque container write → child read ordering) is preserved.
+    """
+    from process_bigraph.scheduling import build_step_network
+
+    class Writer(Step):
+        def inputs(self):
+            return {'seed': 'float'}
+        def outputs(self):
+            return {'u': {'_type': 'map', '_value': 'float'}}
+        def update(self, state):
+            return {}
+
+    class Reader(Step):
+        def inputs(self):
+            return {'x': 'float'}
+        def outputs(self):
+            return {'y': 'float'}
+        def update(self, state):
+            return {'y': state['x']}
+
+    core.register_link('Writer', Writer)
+    core.register_link('Reader', Reader)
+    steps = {
+        ('w',): {'instance': Writer({}, core), 'priority': 1.0,
+                 'inputs': {'seed': ['seed']},       # does NOT read U
+                 'outputs': {'u': ['U']}},            # writes whole U
+        ('c',): {'instance': Reader({}, core), 'priority': 2.0,
+                 'inputs': {'x': ['U', 'x']},
+                 'outputs': {'y': ['y']}},
+    }
+    _ancestors, nodes = build_step_network(steps)
+    # genuine producer of the whole container still orders the child reader
+    assert ('w',) in nodes.get(('U', 'x'), {}).get('before', set())
+
+
+def test_a3_filter_never_adds_a_peer_skipped_edge(core):
+    """A3 must preserve the edge-removal-only invariant. The inout filter runs
+    AFTER the #243 container-restructure peer-skip, never before it — otherwise
+    shrinking the producer set could flip `consumers <= data_producers` from
+    True to False and ADD a producer edge the peer-skip had suppressed.
+
+    Here consumer `a` is an inout accumulator on container P that also reads a
+    child `P/x`, so the peer-skip fires on the pre-A3 producer set {a, c}; `c`
+    is a genuine writer of P. Dropping the inout `a` must NOT promote `c` into a
+    new producer of `P/x` that did not exist before A3.
+    """
+    from process_bigraph.scheduling import build_step_network
+
+    class Acc(Step):            # inout on P, and also reads a child leaf P/x
+        def inputs(self):
+            return {'p': {'_type': 'map', '_value': 'float'}, 'x': 'float'}
+        def outputs(self):
+            return {'p': {'_type': 'map', '_value': 'float'}}
+        def update(self, state):
+            return {}
+
+    class Writer(Step):         # genuine non-inout writer of whole P
+        def inputs(self):
+            return {'seed': 'float'}
+        def outputs(self):
+            return {'p': {'_type': 'map', '_value': 'float'}}
+        def update(self, state):
+            return {}
+
+    core.register_link('Acc', Acc)
+    core.register_link('Writer', Writer)
+    steps = {
+        ('a',): {'instance': Acc({}, core), 'priority': 1.0,
+                 'inputs': {'p': ['P'], 'x': ['P', 'x']},   # inout P + reads P/x
+                 'outputs': {'p': ['P']}},
+        ('c',): {'instance': Writer({}, core), 'priority': 2.0,
+                 'inputs': {'seed': ['seed']},
+                 'outputs': {'p': ['P']}},                   # genuine writer of P
+    }
+    _ancestors, nodes = build_step_network(steps)
+    before = nodes.get(('P', 'x'), {}).get('before', set())
+    # the peer-skip suppressed this node pre-A3; A3 must not resurrect the edge
+    assert ('c',) not in before
 
 
 # ==========================================
@@ -5995,7 +6606,7 @@ def test_version_matches_pyproject():
 
     declared = re.search(
         r'^version\s*=\s*["\']([^"\']+)["\']',
-        pyproject.read_text(), re.MULTILINE)
+        pyproject.read_text(encoding='utf-8'), re.MULTILINE)
     assert declared, 'no version in pyproject.toml'
     assert process_bigraph.__version__ == declared.group(1), (
         f'process_bigraph.__version__ is {process_bigraph.__version__!r} but '

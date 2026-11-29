@@ -15,6 +15,8 @@ Used as part of the Vivarium 2.0 ecosystem for modular biological modeling.
 import os
 import json
 import math
+import warnings
+import heapq
 import inspect
 import time as _time
 import contextvars
@@ -79,6 +81,7 @@ from process_bigraph.scheduling import (  # noqa: F401
     build_trigger_state,
     find_downstream,
     determine_steps,
+    find_step_cycle,
 )
 
 
@@ -298,6 +301,61 @@ def find_instance_paths(
     return hierarchy_depth(instances)
 
 
+def document_leaf_paths(state, prefix=()):
+    """Yield the path to every non-dict leaf in a raw document state tree.
+
+    Used to record which stores a document sets explicitly, so a process's
+    ``initial_state()`` fills only the stores the document left to their type
+    default and never overwrites a document-stated value (#200). Dicts recurse;
+    every non-dict (scalar, list, array, process node leaf) is a leaf. Paths
+    into process nodes are harmless here — they never collide with the store
+    paths a port wires to.
+    """
+    if isinstance(state, dict):
+        for key, value in state.items():
+            yield from document_leaf_paths(value, prefix + (key,))
+    else:
+        yield prefix
+
+
+def without_document_leaves(update, document_leaves, prefix=()):
+    """Return ``update`` with any leaf the document set explicitly removed.
+
+    A leaf whose absolute path is in ``document_leaves`` is dropped (the
+    document value keeps precedence); dicts recurse and now-empty branches are
+    pruned so nothing empty is merged (#200).
+    """
+    if not isinstance(update, dict):
+        return update
+    result = {}
+    for key, value in update.items():
+        child = prefix + (key,)
+        if isinstance(value, dict):
+            pruned = without_document_leaves(value, document_leaves, child)
+            if pruned:
+                result[key] = pruned
+        elif child not in document_leaves:
+            result[key] = value
+    return result
+
+
+def state_has_value_at(state, path):
+    """True iff ``path`` resolves to a present, non-None value in ``state``.
+
+    Used to keep only the document leaves that realize materialized as actual
+    state values. A store declared by type alone (e.g. ``'level': 'float'``)
+    moves to the schema and leaves no state value, so it is NOT treated as a
+    document-stated value and a process's ``initial_state()`` may fill it (#200).
+    """
+    node = state
+    for key in path:
+        if isinstance(node, dict) and key in node:
+            node = node[key]
+        else:
+            return False
+    return node is not None
+
+
 def interval_time_precision(timestep: float) -> int:
     """
     Compute the number of decimal places required to represent the given timestep.
@@ -311,9 +369,54 @@ def interval_time_precision(timestep: float) -> int:
     return len(str(timestep).split('.')[1]) if '.' in str(timestep) else 0
 
 
+def shared_time_precision(intervals) -> Optional[int]:
+    """The common decimal precision of a set of edge intervals, or None.
+
+    Returns the shared ``interval_time_precision`` when every interval lives on
+    one decimal grid (all on the 0.1 grid -> 1, all on the 0.01 grid -> 2,
+    etc.). Returns None when there are no intervals, or when they mix grids —
+    so a mixed-grid document is never rounded to a grid that does not fit all
+    of its processes.
+    """
+    precisions = {interval_time_precision(interval) for interval in intervals}
+    if len(precisions) == 1:
+        return precisions.pop()
+    return None
+
+
 # ===============
 # Process Classes
 # ===============
+
+def validate_config_keys(instance, config, core):
+    """Reject config keys not declared in ``config_schema`` when strict mode is on.
+
+    Opt-in "strict config" mode (issue #232). By default a Process/Step
+    silently ignores config keys that aren't part of its ``config_schema``,
+    so a typo'd or unsupported key passes unnoticed. When the core carries
+    ``strict_config`` truthy (set it directly or via
+    :func:`process_bigraph.allocate_core(strict=True)`), any such undeclared
+    key raises a clear :class:`ValueError` naming the offending key(s) and the
+    process type.
+
+    This is a no-op when ``strict_config`` is falsy/absent on the core, so the
+    default behavior of every existing workspace is unchanged.
+    """
+    if config is None or core is None:
+        return
+    if not getattr(core, 'strict_config', False):
+        return
+    declared = set((getattr(instance, 'config_schema', None) or {}).keys())
+    unknown = [key for key in config if key not in declared]
+    if unknown:
+        type_name = type(instance).__name__
+        raise ValueError(
+            f"{type_name} received unknown config key(s) {sorted(unknown)!r} "
+            f"that are not declared in its config_schema "
+            f"(declared keys: {sorted(declared)!r}). Strict-config mode is on "
+            f"(core.strict_config is set / allocate_core(strict=True)); pass "
+            f"only declared keys, fix the typo, or disable strict mode.")
+
 
 class SyncUpdate:
     """
@@ -350,6 +453,11 @@ class Open(Edge):
         self._command_result: Any = None
         self._pending_command: Optional[
             Tuple[str, Optional[tuple], Optional[dict]]] = None
+
+        # Opt-in strict-config check (issue #232): reject undeclared config
+        # keys before the edge fills/initializes. No-op unless the core has
+        # strict_config set, so default behavior is unchanged.
+        validate_config_keys(self, config, core)
 
         super().__init__(config, core=core)
 
@@ -1194,17 +1302,6 @@ def _project_process_update(update_results: Any, args: Tuple[Any, str, Any]) -> 
     to the previous per-call closure.
     """
     composite, ports_key, process_path = args
-    strict = getattr(composite, '_contract_strict', 'off')
-    if strict != 'off':
-        # v1: only a dict delta is post-checked; list-form (multi-update) is left unchecked.
-        compiled = composite._compiled_contracts.get(process_path)
-        if compiled is not None and isinstance(update_results, dict):
-            from process_bigraph.contract_strict import check_post, handle_violations
-            inputs = composite._cached_view(process_path)
-            fails = check_post(compiled, inputs, update_results)
-            handle_violations(fails, mode=strict, phase='post', path=process_path,
-                              cls='process', emitter=composite._em,
-                              global_time=composite.state.get('global_time', 0.0) if isinstance(composite.state, dict) else 0.0)
     if not isinstance(update_results, list):
         update_results = [update_results]
     check_mode = getattr(composite, '_check_updates', 'off')
@@ -1266,6 +1363,14 @@ class Composite(Process):
         },
         'global_time_precision': 'maybe[float]',
         'run_steps_on_init': 'boolean{false}',
+        # Non-deterministic step-cycle policy (issue #30): 'raise' (default) |
+        # 'warn'. A zero-time step cycle whose members share a priority has no
+        # priority-fixed order, so building rejects it by default (issue #233).
+        # 'warn' opts into a warning and builds anyway, for a document whose
+        # wiring forms such a cycle and whose author accepts the scheduler's
+        # fallback ordering. Unset here, the PROCESS_BIGRAPH_CYCLE_POLICY env
+        # var is consulted; otherwise 'raise'.
+        'cycle_policy': 'maybe[string]',
         # Inner-layer parallelism: when True, run_steps fans out the
         # steps in each layer across a ThreadPoolExecutor. Threads
         # share memory and don't trigger the daemon-process restriction,
@@ -1275,8 +1380,7 @@ class Composite(Process):
         # step hot path releases the GIL (numpy / scipy / numba / C
         # extensions: yes; pure-Python loops: no).
         'parallel_steps': 'boolean{false}',
-        # Runtime contract checking: off (default, zero-cost) | record | raise.
-        'contract_strict': 'string{off}',
+        'orchestration': 'string{temporal}',
         # Debug check of every process/step update: off (default, zero-cost)
         # | record | raise. Flags writes to undeclared ports, NaN/inf values
         # and values that do not fit the port schema. See update_check.py.
@@ -1290,6 +1394,22 @@ class Composite(Process):
         # parallel_steps and bounded by parallel_workers.
         'parallel_processes': 'boolean{false}',
         'parallel_workers': 'maybe[integer]',
+        # Temporal-scheduler strategy for the serial per-tick loop:
+        #   'scan' — the original loop that calls run_process on every
+        #            process every tick (O(P) per tick; O(P^2) total when
+        #            intervals differ, because tick count grows with P).
+        #   'heap' — an event min-heap keyed on each process's next due time:
+        #            pop only the due processes, skip the wasted input slice
+        #            for a process whose next step overruns the run horizon,
+        #            and drop such a process until the next run() (it cannot
+        #            fire again this run). ~O(P log P); bit-identical to 'scan'.
+        #            5x-55x faster on many-rate composites, ~5% slower on
+        #            single-rate ones (heap bookkeeping with nothing to gain).
+        #   'auto' — (default) use 'heap' when the composite has more than one
+        #            distinct process interval, else 'scan'. Never engages for
+        #            parallel_processes or runtime-batched (tick_lifecycle)
+        #            composites, which keep the scan path.
+        'scheduler': 'string{auto}',
         # When True, ``initialize`` trusts ``state`` as-is and skips the
         # per-process ``link_state`` + ``combine`` pass that normally
         # seeds initial values. Set this when loading from a saved
@@ -1354,6 +1474,11 @@ class Composite(Process):
         # `KeyError: 'data'` (case B). Checking the raw document first turns
         # both into the same clear "not ground" error that names the site.
         self._require_ground_input(initial_schema, initial_state)
+
+        # Record which stores the document sets explicitly, BEFORE realize
+        # fills type defaults everywhere. These values keep precedence over a
+        # process's initial_state() (#200).
+        document_leaves = set(document_leaf_paths(initial_state))
 
         # Generate internal schema and state structures using the core engine.
         # Top-level realize: realize_root defaults to () so no merges escape.
@@ -1430,11 +1555,25 @@ class Composite(Process):
                         f'{e}'
                     )
 
-            # Apply the merged edge_state into the global state and update instance paths.
+            # Apply the merged edge_state into the global state. ``self.state``
+            # here is the document with realize's type defaults filled in, so
+            # it must NOT be the winning update — a default 0.0 / False would
+            # outrank a process's initial_state() for overwrite[float]/boolean
+            # ports (#200). Apply edge_state as the update so initial_state()
+            # beats realize-filled defaults, but first drop the leaves the
+            # document set explicitly so those keep precedence over both.
             if edge_state:
-                self.schema, self.state = self.core.combine(
-                    edge_schema, edge_state,
-                    self.schema, self.state)
+                # Keep only the document leaves that realize materialized as
+                # real state values — a type-only store declaration leaves no
+                # value, so initial_state() must still fill it (#200).
+                explicit_leaves = {
+                    path for path in document_leaves
+                    if state_has_value_at(self.state, path)}
+                edge_state = without_document_leaves(edge_state, explicit_leaves)
+                if edge_state:
+                    self.schema, self.state = self.core.combine(
+                        self.schema, self.state,
+                        edge_schema, edge_state)
 
         # Build the effective bridge dict: conduits are merged into
         # outputs for the purposes of process_schema / read_bridge /
@@ -1492,15 +1631,27 @@ class Composite(Process):
                 self.process_schema[port] = wired
 
         # Set the global time precision used to round step time advances.
-        self.global_time_precision = self.config.get('global_time_precision')
+        # A plain Composite (built directly, not via CompositeSpec) gets the
+        # same interval-derived default CompositeSpec applies, so float drift
+        # does not defer the last scheduled update (#266) — e.g. 100 steps of
+        # 0.02 reach 2.0000000000000013 and would otherwise skip the 100th.
+        # An explicit config value always wins; a mixed-grid document is left
+        # unrounded (shared_time_precision returns None).
+        global_time_precision = self.config.get('global_time_precision')
+        if global_time_precision is None:
+            global_time_precision = shared_time_precision(
+                edge['interval']
+                for edge in self.edge_paths.values()
+                if isinstance(edge, dict)
+                and isinstance(edge.get('interval'), (int, float))
+                and not isinstance(edge.get('interval'), bool))
+        self.global_time_precision = global_time_precision
 
         # Inner-layer parallelism: optional ThreadPoolExecutor that
         # fans out the steps in each layer. See the parallel_steps
         # field in interface_schema for the rationale (threading vs.
         # multiprocessing for inner parallelism).
         self._parallel_steps = bool(self.config.get('parallel_steps', False))
-        self._contract_strict = self.config.get('contract_strict') or getattr(self.core, 'contract_strict', 'off')
-        self._compiled_contracts = {}
         # Debug update checking (#99). The config value wins when it turns
         # checking on; otherwise a core-wide ``check_updates`` attribute can.
         check_updates = self.config.get('check_updates')
@@ -1513,6 +1664,14 @@ class Composite(Process):
         self._parallel_processes = bool(self.config.get('parallel_processes', False))
         self._parallel_workers = self.config.get('parallel_workers')
         self._step_executor = None  # lazy: created on first run_steps need
+
+        # Temporal scheduler strategy (see the 'scheduler' config field).
+        self._scheduler_mode = self.config.get('scheduler') or 'auto'
+        if self._scheduler_mode not in ('auto', 'heap', 'scan'):
+            raise ValueError(
+                f"scheduler must be 'auto', 'heap' or 'scan', got {self._scheduler_mode!r}")
+        self._use_heap = False       # decided per run() in _decide_scheduler
+        self._event_heap = None      # event min-heap, (re)built lazily by the heap path
 
         # Initialize a "front" dictionary tracking the next update time and update data per process.
         self.front = {
@@ -2003,27 +2162,16 @@ class Composite(Process):
         path for any path not present.
         """
         self._compiled_links = {}
-        self._compiled_contracts = {}
 
         for path in list(self.process_paths) + list(self.step_paths):
             compiled = self.core.precompile_link(
                 self.schema, self.state, path)
             if compiled is not None:
                 self._compiled_links[path] = compiled
-            if self._contract_strict != 'off':
-                try:
-                    from process_bigraph.contract_strict import compile_contract
-                    node = self.state
-                    for key in path:
-                        node = node[key]
-                    self._compiled_contracts[path] = compile_contract(node['instance'].describe_contract())
-                except Exception:  # noqa: BLE001 - a process without a readable contract is simply unchecked
-                    self._compiled_contracts[path] = None
 
     def _invalidate_caches(self) -> None:
         """Invalidate precompiled link caches, forcing rebuild on next use."""
         self._compiled_links = {}
-        self._compiled_contracts = {}
         self._update_check_ports = {}
         self._runtime_partition_cache = None
 
@@ -2411,6 +2559,55 @@ class Composite(Process):
         # Build the step execution dependency graph
         self.step_dependencies, self.node_dependencies = build_step_network(self.step_paths)
 
+        # Reject only NON-DETERMINISTIC dependency cycles among zero-time
+        # steps. The paper (Supplement 1, 3.8.4) guarantees the step network
+        # is a DAG, but in practice ``determine_steps`` resolves a cycle by
+        # firing the highest-priority runnable step first: that is
+        # deterministic when the cyclic steps carry distinct priorities, and
+        # ``find_step_cycle`` allows those (with a warning). It returns a
+        # cycle here only when two of its members share a priority, so the
+        # tie would fall through to a hash-seed-dependent order and the same
+        # document would give different results in different processes
+        # (issue #233).
+        cycle = find_step_cycle(self.step_dependencies, self.node_dependencies)
+        if cycle is not None:
+            def _name(step_key):
+                if isinstance(step_key, (tuple, list)):
+                    return '/'.join(str(part) for part in step_key)
+                return str(step_key)
+            rendered = ' -> '.join(_name(step_key) for step_key in cycle)
+            message = (
+                f'non-deterministic step dependency cycle detected: '
+                f'{rendered}. These steps form a zero-time feedback cycle AND '
+                f'share a priority, so their evaluation order would depend on '
+                f'PYTHONHASHSEED-driven set-iteration order and differ between '
+                f'processes (process-bigraph paper, Supplement 1, 3.8.4; '
+                f'issue #233). Resolve it by giving the cyclic steps '
+                f'distinct priorities (the scheduler then orders them '
+                f'deterministically), removing one of the mutual input/output '
+                f'wirings, or modelling the feedback as a Process with a '
+                f'non-zero time interval.')
+            # Issue #30: an author who accepts such a cycle can opt into a
+            # warning instead of the raise. Resolution: the Composite's own
+            # ``config['cycle_policy']`` wins; otherwise the
+            # ``PROCESS_BIGRAPH_CYCLE_POLICY`` env var; otherwise ``'raise'``.
+            # Anything but an explicit ``'warn'`` fails CLOSED (raises), so a
+            # typo never silently drops the guard. In warn mode the cycle is
+            # ordered by ``determine_steps``' priority/``repr`` fallback, which
+            # is deterministic across processes (#284) but arbitrary — distinct
+            # priorities still give a meaningful order.
+            policy = (self.config.get('cycle_policy')
+                      or os.environ.get('PROCESS_BIGRAPH_CYCLE_POLICY')
+                      or 'raise')
+            if str(policy).strip().lower() == 'warn':
+                warnings.warn(
+                    message + ' Proceeding because cycle_policy="warn": the '
+                    'scheduler orders this cycle deterministically but '
+                    'arbitrarily.',
+                    stacklevel=2)
+            else:
+                raise ValueError(message)
+
         # Initialize trigger fulfillment state and steps remaining
         self.reset_step_state(self.step_paths)
 
@@ -2668,6 +2865,27 @@ class Composite(Process):
         incrementally based on their configured interval. Updates are applied and
         steps are triggered accordingly.
 
+        Update-timing contract (matters only when intervals are unequal)
+        ----------------------------------------------------------------
+        A process reads its input ports from the shared state **at the start of
+        its interval** (the moment it becomes due), computes its update right
+        then, and the delta is applied when ``global_time`` reaches
+        ``due_time + interval`` — the "stash" model (Supplement 1, §3.8.6).
+        This is **not** the idealized read-at-event-time ``t*`` rule of
+        Supplement 1, §3.8.2: the two agree when every process shares one
+        interval and diverge otherwise, because a slow process applies a delta
+        computed from inputs as they stood one interval earlier. See
+        :meth:`run_process` and ``docs/concepts/composites-and-templates.md``
+        ("Update timing with unequal intervals").
+
+        Chunking caveat: the read-at-start guarantee holds only for a process
+        whose whole next interval fits inside this ``run`` call. A process whose
+        next due time falls past ``global_time + interval`` is deferred to the
+        next ``run`` call and re-reads its inputs there, so ``run(T)`` once can
+        differ from several shorter ``run`` calls over the same span. For
+        chunking-invariant results, pass an ``interval`` at least as large as the
+        largest process interval, or keep intervals equal.
+
         After completion, ``self.process_update_time`` holds the cumulative time
         spent inside process ``invoke()`` calls, and ``self.framework_time`` holds
         the time spent in framework operations (view, project, apply, realize).
@@ -2688,6 +2906,8 @@ class Composite(Process):
         if em.detail_timing:
             self._profile_per_process = True
         self._run_ticks = 0     # per-Composite, so nested runs do not clobber the outer count
+        self._event_heap = None  # (re)built lazily by the heap path
+        self._use_heap = self._decide_scheduler()
         # Rate limit: emit this pair if it is the first run on this Composite or
         # ``heartbeat_s`` has elapsed since the last emitted pair. An error at
         # the end overrides the decision (see ``finally``), because a failure is
@@ -2711,7 +2931,7 @@ class Composite(Process):
         # control flows on the same thread.
         _cc_token = current_composite_var.set(self)
         try:
-            return self._run_inner(interval, force_complete, run_start)
+            return self._orchestration_strategy().advance(interval, force_complete, run_start)
         except BaseException as exc:
             status, error = 'error', f'{type(exc).__name__}: {exc}'
             raise
@@ -2758,101 +2978,251 @@ class Composite(Process):
                 if span is not None:
                     span.end(status, error)
 
-    def _run_inner(self, interval: float, force_complete: bool,
-                   run_start: float) -> None:
-        end_time = self.state['global_time'] + interval
+    def _orchestration_strategy(self):
+        """Resolve (and cache) this Composite's orchestration strategy from the
+        registry. Defaults to ``temporal`` — the event-scheduling loop in
+        :meth:`advance_tick` — so a Composite that declares no ``orchestration``
+        runs exactly as before."""
+        strat = getattr(self, "_orchestration", None)
+        if strat is None:
+            from process_bigraph.orchestration import get_orchestration
+            name = self.config.get("orchestration") or "temporal"
+            strat = self._orchestration = get_orchestration(name)(self)
+        return strat
 
-        # Run any steps that are ready (from init or previous triggers)
+    def run_step_network(self) -> None:
+        """Drain the ready-step DAG to completion: ``run_steps`` self-cascades
+        through ``cycle_step_state``/``trigger_steps``, so this runs every
+        currently-ready step in dependency order. The step-DAG primitive shared
+        by the temporal and workflow orchestration strategies."""
         if self.to_run:
             self.run_steps(self.to_run)
             self.to_run = []
 
-        em = self._em
-        while self.state['global_time'] < end_time or force_complete:
-            full_step = math.inf
-            self._run_ticks = getattr(self, '_run_ticks', 0) + 1
-            em.heartbeat(global_time=self.state['global_time'])
+    def _decide_scheduler(self) -> bool:
+        """Decide whether this run() uses the event-heap tick loop.
 
-            # Partition processes: ones whose runtime opts into batched
-            # tick_lifecycle vs the regular per-process path. The
-            # runtime-managed group(s) get one method call per runtime,
-            # which (a) skips N _cached_view + N invoke calls in this
-            # tick's invoke pass, and (b) returns one combined Defer that
-            # apply_updates walks once instead of N times.
-            managed_paths, runtime_groups = self._partition_processes_by_runtime()
+        Called once per run(). The heap path is only safe/beneficial for the
+        serial, non-runtime-batched loop; parallel_processes and tick_lifecycle
+        (sharded/Ray) composites keep the scan path. In 'auto' mode the heap is
+        used only when more than one distinct process interval is present (a
+        single-rate composite gains nothing and pays heap bookkeeping)."""
+        if self._scheduler_mode == 'scan':
+            return False
+        if self._parallel_processes:
+            return False
+        managed, groups = self._partition_processes_by_runtime()
+        if managed or groups:
+            return False
+        if self._scheduler_mode == 'heap':
+            return True
+        # 'auto': use the heap only for genuinely multi-rate composites.
+        seen = set()
+        for path in self.process_paths:
+            process = get_path(self.state, path)
+            seen.add(process.get('interval'))
+            if len(seen) > 1:
+                return True
+        return False
 
-            # Run each plain (non-runtime-managed) process and compute the
-            # minimum time step that advances simulation.
-            if self._parallel_processes and len(self.process_paths) > 1:
-                full_step = self._run_processes_layer_parallel(
-                    end_time, full_step, force_complete,
-                    skip_paths=managed_paths)
-            else:
-                for path in self.process_paths:
-                    if path in managed_paths:
-                        continue
-                    process = get_path(self.state, path)
-                    full_step = self.run_process(
-                        path, process, end_time, full_step, force_complete)
+    def advance_tick(self, end_time: float, force_complete: bool):
+        """Execute ONE temporal tick toward ``end_time`` — the body of the
+        event-scheduling loop. Returns ``(halted, force_complete)``: ``halted``
+        is True when an opt-in structural halt fired and the run must stop now;
+        ``force_complete`` is returned because the tick may clear it. The
+        ``temporal`` strategy drives this in a loop while ``Composite`` owns the
+        tick mechanics (front, invoke, apply), keeping strategies thin."""
+        # Event-heap scheduler (O(P log P) vs the O(P) per-tick scan below).
+        # Decided once per run() in _decide_scheduler.
+        if self._use_heap:
+            return self._advance_tick_heap(end_time, force_complete)
+        full_step = math.inf
+        self._run_ticks = getattr(self, '_run_ticks', 0) + 1
+        self._em.heartbeat(global_time=self.state['global_time'])
 
-            # Now dispatch each runtime group via its tick_lifecycle hook.
-            # Each call returns one combined Defer (placed at a common-path
-            # slot in self.front) so the downstream apply_updates walks
-            # the schema once for the entire batch.
-            for rt, group in runtime_groups:
-                full_step = self._run_tick_lifecycle(
-                    rt, group, end_time, full_step, force_complete)
+        # Partition processes: runtime-batched (tick_lifecycle) vs per-process.
+        managed_paths, runtime_groups = self._partition_processes_by_runtime()
 
-            if full_step == math.inf:
-                # No process ran — jump to the next scheduled process time
-                next_event = end_time
-                for path in self.front.keys():
-                    if self.front[path]['time'] < next_event:
-                        next_event = self.front[path]['time']
-                self.state['global_time'] = next_event
+        if self._parallel_processes and len(self.process_paths) > 1:
+            full_step = self._run_processes_layer_parallel(
+                end_time, full_step, force_complete,
+                skip_paths=managed_paths)
+        else:
+            for path in self.process_paths:
+                if path in managed_paths:
+                    continue
+                process = get_path(self.state, path)
+                full_step = self.run_process(
+                    path, process, end_time, full_step, force_complete)
 
-            elif self.state['global_time'] + full_step <= end_time:
-                # At least one process ran — advance time and apply its update
-                self.state['global_time'] += full_step
-                updates = []
-                paths = []
+        for rt, group in runtime_groups:
+            full_step = self._run_tick_lifecycle(
+                rt, group, end_time, full_step, force_complete)
 
-                for path, advance in self.front.items():
-                    if advance['time'] <= self.state['global_time'] and advance['update']:
-                        updates.append(advance['update'])
-                        advance['update'] = {}
-                        paths.append(path)
+        if full_step == math.inf:
+            # No process ran — jump to the next scheduled process time
+            next_event = end_time
+            for path in self.front.keys():
+                if self.front[path]['time'] < next_event:
+                    next_event = self.front[path]['time']
+            self.state['global_time'] = next_event
 
-                fw_start = _time.monotonic()
-                self._flush_protocol_runtimes()
-                update_paths = self.apply_updates(updates)
-                update_paths.append(('global_time',)) # updated global time can trigger steps
-                self.expire_process_paths(update_paths)
-                self.steps_run = set()  # Reset for new timestep
-                # Opt-in halt after structural change. EcoliSim sets
-                # ``_halt_after_structural=True`` to mirror v1's halt
-                # via DivisionDetected. Dynamic-structure tests leave
-                # the flag unset for natural cascading.
-                if (getattr(self, '_halt_after_structural', False)
-                        and getattr(self, '_last_apply_structural', False)):
-                    self.framework_time += _time.monotonic() - fw_start
-                    return
-                self.trigger_steps(update_paths)
+        elif self.state['global_time'] + full_step <= end_time:
+            # At least one process ran — advance time and apply its update
+            self.state['global_time'] += full_step
+            updates = []
+            paths = []
+
+            for path, advance in self.front.items():
+                if advance['time'] <= self.state['global_time'] and advance['update']:
+                    updates.append(advance['update'])
+                    advance['update'] = {}
+                    paths.append(path)
+
+            fw_start = _time.monotonic()
+            self._flush_protocol_runtimes()
+            update_paths = self.apply_updates(updates)
+            update_paths.append(('global_time',))  # updated global time can trigger steps
+            self.expire_process_paths(update_paths)
+            self.steps_run = set()  # Reset for new timestep
+            # Opt-in halt after structural change (EcoliSim parity). On halt the
+            # run stops immediately, skipping the post-loop bookkeeping — the
+            # driving loop returns without finalizing framework_time.
+            if (getattr(self, '_halt_after_structural', False)
+                    and getattr(self, '_last_apply_structural', False)):
                 self.framework_time += _time.monotonic() - fw_start
+                return True, force_complete
+            self.trigger_steps(update_paths)
+            self.framework_time += _time.monotonic() - fw_start
 
+        else:
+            # All remaining process events are beyond end_time
+            self.state['global_time'] = end_time
+
+        if force_complete and self.state['global_time'] == end_time:
+            force_complete = False
+
+        return False, force_complete
+
+    def _advance_tick_heap(self, end_time: float, force_complete: bool):
+        """Event-min-heap equivalent of ``advance_tick``.
+
+        Same semantics, but the O(P) per-tick scans (discover due processes,
+        compute the not-due ``full_step`` floor, find the next event, and
+        collect applicable updates) become heap pops. Entries are
+        ``(time, seq, path)``; a popped entry is stale (skipped) when it no
+        longer matches ``self.front[path]['time']`` (lazy deletion). The heap
+        is rebuilt whenever structure changes (``self._event_heap = None``)."""
+        full_step = math.inf
+        self._run_ticks = getattr(self, '_run_ticks', 0) + 1
+        self._em.heartbeat(global_time=self.state['global_time'])
+        gt = self.state['global_time']
+
+        h = self._event_heap
+        if h is None:
+            # Mirror run_process's lazy front init: a newly added process path
+            # (e.g. a division daughter) may be in process_paths but not yet in
+            # front. empty_front schedules it at the current time (due now),
+            # matching stock behavior.
+            for p in self.process_paths:
+                if p not in self.front:
+                    self.front[p] = empty_front(self.state['global_time'])
+            h = self._event_heap = [
+                (self.front[p]['time'], i, p)
+                for i, p in enumerate(self.process_paths)]
+            heapq.heapify(h)
+            self._heap_seq = len(h)
+
+        # Discover due processes (front time <= gt) via heap pops.
+        due = []
+        while h and h[0][0] <= gt:
+            t, _s, p = heapq.heappop(h)
+            fp = self.front.get(p)
+            if fp is None or fp['time'] != t:
+                continue  # stale entry
+            due.append(p)
+        # Not-due floor on full_step = (min remaining event time) - gt.
+        if h:
+            delay = h[0][0] - gt
+            if delay < full_step:
+                full_step = delay
+        # Run due processes (run_process folds their futures into full_step,
+        # incl. the future>end_time guard), then re-push their new times.
+        for p in due:
+            process = get_path(self.state, p)
+            full_step = self.run_process(p, process, end_time, full_step, force_complete)
+            fp = self.front[p]
+            if fp['time'] > gt:
+                # Advanced normally — reschedule at its next event time.
+                heapq.heappush(h, (fp['time'], self._heap_seq, p))
+                self._heap_seq += 1
+            elif not force_complete and fp['time'] + process['interval'] > end_time:
+                # Horizon overrun: front['time'] did not advance and the next
+                # step falls past this run's end. It cannot fire again this run,
+                # so DROP it from the heap instead of re-popping it every
+                # remaining tick (this is what kills the O(P x tail-ticks)
+                # re-examination). The heap is rebuilt at the next run() from
+                # ``front``, so the process returns deferred exactly as before.
+                pass
             else:
-                # All remaining process events are beyond end_time
-                self.state['global_time'] = end_time
+                # Did not advance but not a horizon overrun (rare catch-up) —
+                # keep it schedulable so it can fire again.
+                heapq.heappush(h, (fp['time'], self._heap_seq, p))
+                self._heap_seq += 1
 
-            if force_complete and self.state['global_time'] == end_time:
-                force_complete = False
+        if full_step == math.inf:
+            next_event = end_time
+            if h and h[0][0] < next_event:
+                next_event = h[0][0]
+            self.state['global_time'] = next_event
 
-        total = _time.monotonic() - run_start
-        # Framework time = total minus process update time
-        # (the process_update_time was accumulated in process_update and,
-        # for batched-runtime processes, in _run_tick_lifecycle)
-        self.framework_time = total - self.process_update_time
-        self._last_run_total_time = total
+        elif self.state['global_time'] + full_step <= end_time:
+            self.state['global_time'] += full_step
+            new_gt = self.state['global_time']
+            updates = []
+            update_paths_local = []
+            # Applicable updates: front time <= new_gt. Pop them, collect any
+            # pending delta, and re-push (they stay scheduled for their next run).
+            apply_batch = []
+            while h and h[0][0] <= new_gt:
+                t, _s, p = heapq.heappop(h)
+                fp = self.front.get(p)
+                if fp is None or fp['time'] != t:
+                    continue
+                apply_batch.append((p, fp))
+            for p, fp in apply_batch:
+                if fp['update']:
+                    updates.append(fp['update'])
+                    fp['update'] = {}
+                    update_paths_local.append(p)
+                heapq.heappush(h, (fp['time'], self._heap_seq, p))
+                self._heap_seq += 1
+
+            fw_start = _time.monotonic()
+            self._flush_protocol_runtimes()
+            update_paths = self.apply_updates(updates)
+            update_paths.append(('global_time',))
+            self.expire_process_paths(update_paths)
+            self.steps_run = set()
+            if (getattr(self, '_halt_after_structural', False)
+                    and getattr(self, '_last_apply_structural', False)):
+                self._event_heap = None  # structure changed — rebuild next run
+                self.framework_time += _time.monotonic() - fw_start
+                return True, force_complete
+            self.trigger_steps(update_paths)
+            # A structural apply can add/remove process paths; drop the heap so
+            # it rebuilds from the new front on the next tick.
+            if getattr(self, '_last_apply_structural', False):
+                self._event_heap = None
+            self.framework_time += _time.monotonic() - fw_start
+
+        else:
+            self.state['global_time'] = end_time
+
+        if force_complete and self.state['global_time'] == end_time:
+            force_complete = False
+
+        return False, force_complete
 
     def timing_summary(self) -> TimingSummary:
         """Return a ``TimingSummary`` describing the most recent ``run()`` call.
@@ -2882,15 +3252,20 @@ class Composite(Process):
             per_process=dict(self._per_process_time),
         )
 
-    @staticmethod
-    def _raise_not_ground(unfilled) -> None:
-        """Raise the shared "not ground" error naming the open site paths."""
-        named = ', '.join(repr('/'.join(path)) for path in unfilled)
-        raise ValueError(
-            f'composite document is not ground — required site(s) left '
-            f'unfilled: {named}. An open site is a hole where a process '
-            f'or value should be; fill it before constructing the '
-            f'composite (bigraph_schema `fill_sites` / `build`).')
+    def _raise_unfilled(self, unfilled_pairs) -> None:
+        """Raise a contract-aware :class:`~process_bigraph.holes.UnfilledHoleError`
+        for the open ``(path, site)`` pairs.
+
+        Names each hole's required contract (typed face + conditions) and the
+        registered processes that would fill it, in place of the opaque
+        ``KeyError: 'data'`` an unfilled address site would otherwise raise deep
+        in realization. The error subclasses ``ValueError``, so existing
+        ``except ValueError`` callers keep catching it, and its message keeps the
+        "not ground — required site(s) left unfilled" lineage.
+        """
+        from process_bigraph.holes import build_unfilled_hole_error
+        ordered = sorted(unfilled_pairs, key=lambda pair: pair[0])
+        raise build_unfilled_hole_error(self.core, ordered)
 
     def _require_ground_input(
             self,
@@ -2927,10 +3302,12 @@ class Composite(Process):
             # A site is a state-level hole: inspect the document as written,
             # so a declared `schema` type cannot hide a `state` site.
             accessed = self.core.access(initial_state)
-            unfilled = sorted({
-                tuple(path)
-                for path, site in interfaces(accessed)[0]._places
-                if getattr(site, '_default', None) is None})
+            # Keep one (path, site) per unique path; collect_sites/interfaces may
+            # address a site more than once.
+            unfilled = {}
+            for path, site in interfaces(accessed)[0]._places:
+                if getattr(site, '_default', None) is None:
+                    unfilled.setdefault(tuple(path), site)
         except Exception:
             # If the raw document cannot be inspected for any reason, do not
             # mask that behind this check — fall through to realization and
@@ -2938,7 +3315,7 @@ class Composite(Process):
             return
 
         if unfilled:
-            self._raise_not_ground(unfilled)
+            self._raise_unfilled(list(unfilled.items()))
 
     def _require_ground_document(self) -> None:
         """Reject a document that still has unfilled template holes.
@@ -2962,14 +3339,14 @@ class Composite(Process):
         from bigraph_schema.assembly import collect_sites
 
         # ``collect_sites`` addresses each site twice (bare key and path);
-        # collapse to unique paths.
-        unfilled = sorted({
-            tuple(path)
-            for path, site in collect_sites(self.schema).values()
-            if getattr(site, '_default', None) is None})
+        # collapse to one (path, site) per unique path.
+        unfilled = {}
+        for path, site in collect_sites(self.schema).values():
+            if getattr(site, '_default', None) is None:
+                unfilled.setdefault(tuple(path), site)
 
         if unfilled:
-            self._raise_not_ground(unfilled)
+            self._raise_unfilled(list(unfilled.items()))
 
     def _require_advancing_interval(
             self,
@@ -3026,6 +3403,23 @@ class Composite(Process):
         This updates the `self.front` to store when the process is due next,
         and captures its update as a deferred computation.
 
+        Read-at-start contract: when the process is due
+        (``process_time <= global_time``), its input state is sliced **now**
+        via ``_cached_view(path)`` and ``process_update`` is called immediately,
+        but the resulting ``Defer`` is stashed in ``self.front[path]['update']``
+        and only applied once ``global_time`` reaches ``future`` (= due time +
+        interval). So inputs are read at the **start** of the interval and the
+        delta lands at the **end**. With unequal intervals this differs from the
+        read-at-event-time ``t*`` rule of Supplement 1 §3.8.2; it is the §3.8.6
+        stash model. See :meth:`run` and the concepts doc for the full contract.
+
+        Note: the ``'future'`` branch below pops a per-process state stash that
+        §3.8.6 uses to keep a long interval chunking-invariant across successive
+        ``run`` calls. Nothing currently writes that key, so a process whose next
+        interval overruns the current ``run`` window is simply deferred and
+        re-reads its inputs on the next ``run`` call (see the chunking caveat on
+        :meth:`run`).
+
         Args:
             path: The path to the process in the state/schema tree.
             process: The dictionary representing the process (must contain 'interval').
@@ -3043,6 +3437,28 @@ class Composite(Process):
         process_time = self.front[path]['time']
 
         if process_time <= self.state['global_time']:
+            # Heap path only: skip the wasted input slice for a process whose
+            # next step overruns the run horizon. Such a process is deferred to
+            # the next run() anyway (its update is skipped and front['time']
+            # stays put), so the slice here would be discarded — yet the code
+            # below slices BEFORE the future>end_time guard, so without this a
+            # large-interval process is re-sliced every remaining tick (O(P x
+            # ticks) waste; ~99% of all view-slicing on many-rate runs). Only
+            # sound when the interval cannot change, i.e. the default
+            # (non-adaptive) calculate_timestep; adaptive processes and the scan
+            # path keep the original behavior.
+            if (self._use_heap
+                    and 'future' not in self.front[path]
+                    and type(process['instance']).calculate_timestep
+                        is Process.calculate_timestep):
+                prospective = process_time + process['interval']
+                if self.global_time_precision:
+                    prospective = round(prospective, self.global_time_precision)
+                if not force_complete and prospective > end_time:
+                    delay = prospective - self.state['global_time']
+                    if delay < full_step:
+                        full_step = delay
+                    return full_step
             # Use future state if already scheduled and saved
             if 'future' in self.front[path]:
                 future_front = self.front[path].pop('future')
@@ -3233,14 +3649,6 @@ class Composite(Process):
         # summary of the state it was handed (process_bigraph.events), then
         # re-raise the ORIGINAL exception unchanged -- callers may classify
         # control-flow exceptions by type, so the type must propagate as is.
-        if self._contract_strict != 'off':
-            compiled = self._compiled_contracts.get(path)
-            if compiled is not None:
-                from process_bigraph.contract_strict import check_pre, handle_violations
-                fails = check_pre(compiled, clean_state)
-                handle_violations(fails, mode=self._contract_strict, phase='pre', path=path,
-                                  cls=type(process['instance']).__name__, emitter=self._em,
-                                  global_time=self.state.get('global_time', 0.0) if isinstance(self.state, dict) else 0.0)
         t0 = _time.monotonic()
         try:
             update = process['instance'].invoke(clean_state, interval)

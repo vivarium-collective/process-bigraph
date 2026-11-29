@@ -207,7 +207,7 @@ def _script_body(instance: Any,
         f'--in {port}="${{{port}}}"' for port in inputs_wires
     )
     out_flags = ' '.join(
-        f'--out {port}={port}.json' for port in outputs_wires
+        f'--out {port}=.{port}.json' for port in outputs_wires
     )
     parts = [
         f'{python} -m process_bigraph.run_step',
@@ -336,7 +336,12 @@ def _process_block(step_name: str,
         lines.append('    output:')
         for port in outputs_wires:
             if port not in class_overrides and uses_run_step:
-                decl = f'path "{port}.json"'
+                # run_step writes the value manifest as a DOTFILE (.<port>.json;
+                # see _script_body). Dotfiles keep an override glob on the SAME
+                # port (e.g. `path "sweep_*"`) from also matching the manifest --
+                # which would collide an N->1 gather. An explicit (non-glob) decl
+                # still captures the dotfile, so plain 1->1 wires are unaffected.
+                decl = f'path ".{port}.json"'
             else:
                 decl = _port_to_nextflow_decl(
                     port, step_outputs_schema.get(port, {}), class_overrides)
@@ -491,24 +496,6 @@ def _unified_order(step_paths: Dict[Path, Dict],
     return ordered
 
 
-def _insert_position(workflow_lines: List[str],
-                     input_paths: List[Path],
-                     path_to_channel: Dict[Path, str]) -> int:
-    """Index at which to splice a call so it follows its own producers.
-
-    The composite-node loop runs after the Step loop, so a naive append puts a
-    producer AFTER its consumer. Insert instead just past the last line that
-    assigns one of this node's input channels.
-    """
-    wanted = {path_to_channel[p] for p in input_paths if p in path_to_channel}
-    pos = 1
-    for i, line in enumerate(workflow_lines):
-        lhs = line.strip().split('=')[0].strip()
-        if lhs in wanted:
-            pos = i + 1
-    return pos
-
-
 def _terminal_channels(step_paths: Dict[Path, Dict],
                        step_dependencies: Dict[Path, Dict],
                        path_to_channel: Dict[Path, str]) -> List[str]:
@@ -530,25 +517,6 @@ def _terminal_channels(step_paths: Dict[Path, Dict],
                 if ch not in out:
                     out.append(ch)
     return out
-
-
-def _homogeneous_group(step_paths: Dict[Path, Dict],
-                       order: List[Path]) -> Dict[str, List[Path]]:
-    """Group step paths by (class, rendered script) -- the "re-roll" key.
-
-    An unrolled document expresses N identical units as N distinct nodes.
-    Nextflow's natural form is ONE process invoked over a channel of N items,
-    which is also the only form whose outputs arrive as a single channel (and
-    therefore the only one that can be gathered without an N-way merge).
-    Nodes that share a class AND render an identical script body are exactly
-    the nodes that can be re-rolled that way.
-    """
-    groups: Dict[str, List[Path]] = {}
-    for sp in order:
-        inst = step_paths[sp]['instance']
-        key = type(inst).__module__ + '.' + type(inst).__qualname__
-        groups.setdefault(key, []).append(sp)
-    return groups
 
 
 def render_composite(composite: Any, options: Optional[Dict[str, Any]] = None) -> str:
@@ -583,6 +551,21 @@ def render_composite(composite: Any, options: Optional[Dict[str, Any]] = None) -
     workflow_name = options.get('workflow_name', 'main')
     header = options.get('header', 'nextflow.enable.dsl=2\n')
     python = options.get('python', 'python')
+    name_prefix = options.get('_name_prefix', '')
+
+    def _proc_name(path: Path) -> str:
+        """Process name made globally unique by the ancestor sub-workflow prefix.
+
+        Nextflow DSL2 process names are GLOBAL. ``_path_to_step_name`` only makes
+        a FULL path unique, but the recursive sub-composite render sees inner-only
+        paths, so two sibling sub-composites that each contain a like-named step
+        (e.g. ``lineage_s0``) would emit the same ``process`` twice and DSL2 would
+        not compile. ``_name_prefix`` carries the chain of enclosing
+        composite-node names (``runs_v0`` -> ``runs_v0_lineage_s0``). Channel and
+        variable names are workflow-local and are deliberately NOT prefixed.
+        """
+        base = _path_to_step_name(path)
+        return f'{name_prefix}_{base}' if name_prefix else base
 
     step_paths = composite.step_paths
     step_dependencies = getattr(composite, 'step_dependencies', {}) or {}
@@ -648,13 +631,13 @@ def render_composite(composite: Any, options: Optional[Dict[str, Any]] = None) -
     for step_path in order:
         if step_path not in step_paths:
             # A composite node: reserve its ordered slot; the loop below fills it.
-            workflow_lines.append(f'@@SUBWF:{_path_to_step_name(step_path)}@@')
+            workflow_lines.append(f'@@SUBWF:{_proc_name(step_path)}@@')
             continue
         step = step_paths[step_path]
         instance = step['instance']
         inputs_wires = step.get('inputs') or {}
         outputs_wires = step.get('outputs') or {}
-        name = _path_to_step_name(step_path)
+        name = _proc_name(step_path)
 
         if _is_plumbing(instance):
             workflow_lines.append(
@@ -727,7 +710,7 @@ def render_composite(composite: Any, options: Optional[Dict[str, Any]] = None) -
         instance = node.get('instance')
         if not isinstance(instance, _Composite):
             continue
-        name = _path_to_step_name(node_path)
+        name = _proc_name(node_path)
         inputs_wires = node.get('inputs') or {}
         outputs_wires = node.get('outputs') or {}
         inner_steps = getattr(instance, 'step_paths', {}) or {}
@@ -739,6 +722,12 @@ def render_composite(composite: Any, options: Optional[Dict[str, Any]] = None) -
         if nest and inner_steps:
             sub_opts = dict(options)
             sub_opts['workflow_name'] = name
+            # Thread the (already-prefixed) sub-workflow name down as the prefix
+            # for every process DEFINED inside it, so a sibling sub-composite's
+            # like-named step becomes a distinct global process name. `name`
+            # itself is globally unique (it carries this scope's own prefix), so
+            # the inner scope accumulates the full ancestor chain.
+            sub_opts['_name_prefix'] = name
             sub_opts['_emit_ports'] = list(outputs_wires)
             sub_opts['_take_ports'] = list(inputs_wires)
             sub_text = render_composite(instance, {**sub_opts, 'header': ''})

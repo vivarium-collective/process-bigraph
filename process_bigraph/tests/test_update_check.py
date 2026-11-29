@@ -102,7 +102,7 @@ APPLIES_CLEANLY = [
     ('integer', 1, np.uint8(2)),
     ('boolean', False, np.bool_(True)),
     ('range[0,1]', 0.5, -0.25),                          # a change, not a state:
-    ('nonnegative', 3.0, -2.0),                          # bounds are contract_strict's job
+    ('nonnegative', 3.0, -2.0),                          # bounds are not checked
     ('list[float]', [1.0, 1.0], np.array([1.0, 2.0])),
     ('list[float]', [1.0, 1.0], np.array([1, 2])),
     ('list[float]', [1.0], [2]),

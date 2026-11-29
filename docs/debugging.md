@@ -1,12 +1,11 @@
 # Debugging a composite
 
-Three opt-in tools help when a simulation runs but gives the wrong answer, or
+Two opt-in tools help when a simulation runs but gives the wrong answer, or
 runs slowly. All are off by default and cost nothing when off.
 
 | Question | Tool | How to turn it on |
 | --- | --- | --- |
 | Is a process returning a malformed update? | `check_updates` | Composite config `check_updates: raise` or `record` |
-| Is a process breaking its declared contract? | `contract_strict` | Composite config `contract_strict: raise` or `record` |
 | Which process is slow? | `timing_summary()` | `PROCESS_BIGRAPH_PROFILE_PROCESSES=1`, or `composite._profile_per_process = True` |
 
 ## Checking process updates (`check_updates`)
@@ -32,8 +31,7 @@ the state. Three problems are reported:
   list port, sparse `[(index, delta), ...]` updates for an array port, and
   partial dicts for struct-like ports. Bounded types such as `range[0,1]` and
   `nonnegative` are not bounds-checked here, since a negative change to a
-  non-negative store is normal; `contract_strict` checks bounds on the
-  resulting value.
+  non-negative store is normal.
 
 ```python
 sim = Composite({'state': doc, 'check_updates': 'raise'}, core=core)
@@ -64,12 +62,6 @@ it; they are still scanned for NaN and infinity. In `record` mode a
 type-mismatched value is still applied afterwards, so it may also raise from
 `apply`; the violation is recorded first, so `sim.update_violations` names the
 process responsible.
-
-## Checking contracts (`contract_strict`)
-
-Processes that declare a contract (bounds on ports, plus `pre`, `post` and
-`invariant` conditions) can have it checked on every invoke. See
-`process_bigraph/contract_strict.py`.
 
 ## Finding slow processes (`timing_summary`)
 

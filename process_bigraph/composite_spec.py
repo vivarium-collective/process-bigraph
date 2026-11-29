@@ -268,16 +268,10 @@ def _derive_global_time_precision(doc):
     document lives on one decimal grid (e.g. all on the 0.1 grid -> 1), else
     ``None`` (no intervals, or a mix of grids we must not round across).
     """
-    from process_bigraph.composite import interval_time_precision
+    from process_bigraph.composite import shared_time_precision
 
     state = doc.get("state", doc) if isinstance(doc, dict) else doc
-    precisions = {
-        interval_time_precision(interval)
-        for interval in _iter_edge_intervals(state)
-    }
-    if len(precisions) == 1:
-        return precisions.pop()
-    return None
+    return shared_time_precision(_iter_edge_intervals(state))
 
 
 @dataclass
@@ -288,6 +282,11 @@ class CompositeSpec:
     tags: list = field(default_factory=list)
     parameters: dict = field(default_factory=dict)
     default_n_steps: "int | None" = None
+    # Preferred run duration as a unit-bearing quantity string, e.g. "2 hours",
+    # "500 years" — the composite's own run timescale (typically coarser than
+    # its internal processes' intervals). A UI hint for the Run window; it does
+    # not change the engine (runs still advance in steps). None = unset.
+    preferred_time: "str | None" = None
     visualizations: list = field(default_factory=list)
     analyses: list = field(default_factory=list)
     emitters: list = field(default_factory=list)
@@ -298,6 +297,13 @@ class CompositeSpec:
     default_state_ref: "str | None" = None
     module: str = ""
     core_extensions: list = field(default_factory=list)
+    # Short modeling-method tags, e.g. ["PHREEQC speciation", "FiPy FVM transport"].
+    # Optional + backward-compatible; old composites that declare none get [].
+    methods: list = field(default_factory=list)
+    # Honest label for whether this composite wraps a genuine simulator
+    # ("real") or is a coarse-grained hand-rolled reproduction ("reproduction").
+    # Empty string when undeclared. Optional + backward-compatible.
+    fidelity: str = ""
     global_time_precision: "float | int | None" = None
 
     def __post_init__(self) -> None:
@@ -358,6 +364,7 @@ class CompositeSpec:
             tags=list(raw.get("tags") or []),
             parameters=dict(raw.get("parameters") or {}),
             default_n_steps=raw.get("default_n_steps"),
+            preferred_time=raw.get("preferred_time"),
             visualizations=list(raw.get("visualizations") or []),
             analyses=list(raw.get("analyses") or []),
             emitters=list(raw.get("emitters") or []),
@@ -367,6 +374,8 @@ class CompositeSpec:
             builder=builder,
             default_state_ref=raw.get("default_state_ref"),
             module=raw.get("module", ""),
+            methods=list(raw.get("methods") or []),
+            fidelity=raw.get("fidelity", ""),
             global_time_precision=raw.get("global_time_precision"),
         )
 
@@ -529,11 +538,16 @@ def clear_registry() -> None:
 
 def composite_spec(*, name, description="", parameters=None, visualizations=None,
                    emitters=None, analyses=None, tags=None, default_n_steps=None,
-                   core_extensions=None, default_state_ref=None):
+                   preferred_time=None, core_extensions=None, default_state_ref=None,
+                   methods=None, fidelity=""):
     """Decorator: register a generator function as a CompositeSpec.
 
     The wrapped fn becomes the spec's ``builder``; its id is
     ``"<fn.__module__>.<name>"``. Returns the original fn unchanged.
+
+    ``methods`` / ``fidelity`` are optional modeling-provenance metadata (see
+    the :class:`CompositeSpec` field docs): a list of short method tags and a
+    ``"real"``/``"reproduction"`` honesty label. Both default to empty.
     """
     def decorate(fn):
         spec = CompositeSpec(
@@ -543,6 +557,7 @@ def composite_spec(*, name, description="", parameters=None, visualizations=None
             tags=list(tags or []),
             parameters=dict(parameters or {}),
             default_n_steps=default_n_steps,
+            preferred_time=preferred_time,
             visualizations=list(visualizations or []),
             analyses=list(analyses or []),
             emitters=list(emitters or []),
@@ -550,6 +565,8 @@ def composite_spec(*, name, description="", parameters=None, visualizations=None
             module=fn.__module__,
             default_state_ref=default_state_ref,
             core_extensions=list(core_extensions or []),
+            methods=list(methods or []),
+            fidelity=fidelity or "",
         )
         register(spec)
         return fn

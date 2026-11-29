@@ -38,7 +38,7 @@ Nothing else connects them.
   "inputs":   { "substrates": { "glucose": ["fields", "glucose"] },   // ← wiring path
                 "biomass": ["fields", "ecoli core"] },                //   into a shared store
   "outputs":  { "substrates": { "glucose": ["fields", "glucose"] }, /* … */ },
-  "interval": 1.0
+  "interval": 1.0                           // seconds; or a unit string, e.g. "1 min"
 }
 ```
 
@@ -49,6 +49,64 @@ installed packages"; `DynamicFBA` is the registered class name.
 Two more structural facts: a composite can **nest** — a node can itself be a
 sub-composite, so big models are built from small ones (containment) — and time is
 **per-process** (`interval`), so fast and slow processes advance on one shared state.
+
+#### Timestep units
+
+`interval` is optional (default `1.0`) and expressed in the canonical time base,
+**seconds**. You may also declare it as a pint time string — `"1 min"`,
+`"2 minutes"`, `"30 s"` — which is converted to seconds when the composite is
+realized, so the scheduler always counts in seconds and all the stash-model rules
+above are unaffected. The declared unit is preserved (as `interval_units`) for
+faithful re-serialization and for display in the composite viewer (e.g. "· every
+1 min", with "60 s" on hover). A bare number has no declared unit; a non-time or
+unparseable string raises an error rather than being silently dropped.
+
+### Update timing with unequal intervals (the stash model)
+
+When processes have **different** intervals, *when* a process reads its inputs
+matters, and the implemented contract differs from the idealized description in
+the paper. This is the behavior `Composite.run()` actually gives:
+
+- **Read at the start of the step, apply at the end.** When a process becomes
+  due at time `t0`, the scheduler reads its input ports from the shared state
+  **at `t0`**, computes its update immediately, and holds (*stashes*) the result
+  until `global_time` reaches `t0 + interval`, at which point the delta is
+  applied. So a process with interval `Δ` sees a fixed snapshot of its inputs
+  for the whole step `[t0, t0 + Δ)` and writes the result at the end. This is
+  deliberate: every process due at the same instant sees the same pre-update
+  state, so the tick has no hidden intra-tick ordering dependence.
+
+- **Why this can differ from "read at the event time".** The paper's formal
+  "Process Update" (Supplement 1, §3.8.2) reads a process's inputs at the event
+  time `t*` at which its update is *due* — i.e. at the **end** of the interval.
+  The two rules **coincide when every process has the same interval** (all
+  processes read and write on the same ticks), and **diverge when intervals are
+  unequal**: a slow process applies at `t*` a delta computed from its inputs as
+  they stood one interval earlier, so it effectively lags a faster neighbor by
+  up to one of its own intervals. The implementation follows the *stash model*
+  (Supplement 1, §3.8.6), i.e. read-at-start, not the §3.8.2 read-at-`t*`
+  idealization; the two Supplement sections describe the same system at
+  different levels of detail, and §3.8.6 is the one the code realizes.
+
+  Worked example (deltas returned by each process):
+  `x' = x + 0.5·(y − x)` on `p1` with interval 1, `y' = y + 0.25·(x − y)` on
+  `p2` with interval 2, starting `x = 1, y = 0`. At `t = 2`, `p2`'s first update
+  uses the inputs it read at `t = 0` (`x = 1, y = 0`), giving `y = 0.25` — not
+  the `y = 0.125` you would get by reading `x` as it stands at `t = 2`.
+
+- **Chunking caveat.** The read-at-start guarantee holds for a process whose
+  **entire next interval fits inside the current `run(interval)` call**. If a
+  process's next due time would fall *after* the end of the current `run()`
+  window, that process is not scheduled within this call; it is re-evaluated at
+  the start of the *next* `run()` call and reads its inputs then. As a result,
+  a span computed as a single `run(T)` can differ from the same span computed as
+  several shorter `run()` calls when some process interval is larger than a
+  chunk. **For chunking-invariant results, call `run()` with an interval at
+  least as large as the largest process interval, or keep all intervals equal.**
+  (The per-process state stash that §3.8.6 describes to make long intervals
+  fully chunking-invariant is only partially realized today — the read half
+  exists, the cross-`run()` carry-over does not — so this caveat is a known
+  limitation rather than a guarantee.)
 
 ### Static vs generator composites
 
@@ -62,53 +120,46 @@ A composite comes in two forms:
 
 Both resolve to the same thing the engine runs: a `Composite` (`composite.py`).
 
-### Processes and draft processes
+### Processes and holes (drafts)
 
 A **Process** is a class with typed `inputs()`/`outputs()` and an `update()`. But you
-don't always have the mechanism yet — that's what a **draft process** is for.
+don't always have the mechanism yet — and when you don't, you leave the slot as a
+**hole** rather than inventing a node for it.
 
-A `DraftProcess` (`draft_process.py`, ≥ 1.8.3 —
-`from process_bigraph import DraftProcess, draft_process`) declares a **contract**:
-input/output ports plus a human-readable description of the transformation it is *meant*
-to perform — but carries **no `update` dynamics**. It inherits the base no-op update, so
-if stepped it stays inert and never fabricates behavior. That lets you drop a node into a
-model's topology, wire it to stores, and review the whole thing *before* committing the
-mechanism.
+A hole is an open **site** (§2) whose `_sort` names a `ProcessContract` — its typed face
+(ports with types, units, bounds) plus any conditions. It *is* the draft: the interface
+is declared and reviewable, the mechanism is simply absent until the hole is filled. A
+real process fills the hole when its own contract *admits* the hole's — the same
+filling discipline (`admits` / `fill_sites`) that fills any site.
 
 ```python
-from process_bigraph import DraftProcess, draft_process
+from bigraph_schema.contract import ProcessContract
 
-@draft_process(name="PTH secretion",
-    inputs={"ca_sense": "float"}, outputs={"pth_out": "float"},
-    contract={"summary": "...", "senses": "...", "makes": "..."})
-class PTHSecretion(DraftProcess):
-    pass
+# register the intended interface as a named contract …
+core.register_contract("PTHSecretion", ProcessContract(
+    summary="senses serum Ca, secretes PTH",
+    face={"inputs": {"ca_sense": "float"}, "outputs": {"pth_out": "float"}}))
+
+# … and leave the slot as a hole sorted by it
+document = {"parathyroid": {"secretion": {"_type": "site", "_sort": "PTHSecretion"}}}
 ```
 
-**How it fits in.** A `DraftProcess` is a real Process subclass, so it is a first-class
-node in a composite — wired to stores through `inputs`/`outputs` like any process. Two
-consequences:
+**How it fits in.** A composite with an open required hole is **not ground** — it will
+not build. `Composite` rejects it with an `UnfilledHoleError` that names the hole, the
+contract it requires, and the registered processes `find_candidates` reports as
+admissible — an actionable report, not an opaque `KeyError`. Fill the hole with an
+admissible process (`fill_sites` / `templates.fill_template`) and the document becomes
+ground and runs. The whole lifecycle is walked in
+[designing-with-holes.md](designing-with-holes.md).
 
-- Because a workspace's `build_core()` walks the package and registers every Process, a
-  module-scope draft **auto-registers** and shows in the dashboard (Modules → Processes)
-  marked DRAFT, with its ports and contract. Its ports/contract are class-level
-  attributes, introspectable **uninitialized** (discovery calls `inputs()`/`outputs()`
-  on the class and `describe()` on `cls.__new__(cls)`), so it appears without ever being
-  stepped.
-- A composite containing only real + draft nodes is still **ground** — it *runs*, and
-  the draft simply no-ops. Contrast a **site** (§2): a document with an open site is *not*
-  ground and won't run at all.
-
-That gives two complementary placeholders at different stages of a build:
-
-| | What it is | Is the doc runnable? | Use it to… |
-|---|---|---|---|
-| **Site** (`_type: site`) | an empty *hole* — no node yet | **No** — ungrounded until filled | leave a slot in a *template* for a whole composite/process/value to be plugged in later |
-| **Draft process** | a *present but inert* node (ports + contract, no `update`) | **Yes** — runs, the node no-ops | stub a specific mechanism *in place* so the topology is complete and reviewable before the biology is written |
-
-Typical workflow: design the model topology, drop a `DraftProcess` where a mechanism
-will go (so the wiring and contract are reviewable and the model already runs), then
-replace the draft with a real Process once the mechanism is committed.
+> **Deprecated — `DraftProcess` / `@draft_process`.** The older model stubbed a mechanism
+> as a *present but inert* node (a real Process subclass with a no-op `update` and a
+> free-form `contract` dict). It still works but now emits `DraftProcessDeprecationWarning`;
+> prefer a hole. `draft_to_contract(cls)` turns an existing draft's ports + free-form
+> contract into a real `ProcessContract` you can register and sort a hole by. The one
+> affordance it had that a hole lacks — a composite that *runs* (inertly) with the stub in
+> place — is deliberately dropped: an unimplemented mechanism should block the build and
+> say so, not run as if it were there.
 
 ---
 

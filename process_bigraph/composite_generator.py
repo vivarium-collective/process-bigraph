@@ -37,6 +37,7 @@ class GeneratorEntry:
     func: Callable[..., dict]
     module: str
     default_n_steps: int | None = None  # framework-owned runtime knob; UI pre-fill
+    preferred_time: str | None = None   # unit-bearing run timescale, e.g. "500 years"
     # Canonical visualizations that ship with this composite. Each entry is
     # a Study-spec visualization dict ({name, address, config, ...}). When
     # a Study is built on top of this composite the dashboard merges these
@@ -71,6 +72,14 @@ class GeneratorEntry:
     # package's ``register_*`` functions here lets the runner apply them to
     # the right core. See ``apply_core_extensions``.
     core_extensions: list[Callable[[Any], Any]] = field(default_factory=list)
+    # Short modeling-method tags this composite declares (e.g.
+    # ``["PHREEQC speciation", "FiPy FVM transport"]``). Optional + backward-
+    # compatible; mirrors ``CompositeSpec.methods``.
+    methods: list[str] = field(default_factory=list)
+    # Honest fidelity label: ``"real"`` (wraps a genuine simulator) or
+    # ``"reproduction"`` (coarse-grained hand-rolled model). ``""`` when
+    # undeclared. Mirrors ``CompositeSpec.fidelity``.
+    fidelity: str = ""
 
 
 def _entry_for(spec) -> GeneratorEntry:
@@ -84,10 +93,13 @@ def _entry_for(spec) -> GeneratorEntry:
               else (_cs._resolve_builder(spec.builder, spec.module) if spec.builder else None)),
         module=spec.module,
         default_n_steps=spec.default_n_steps,
+        preferred_time=getattr(spec, "preferred_time", None),
         visualizations=spec.visualizations,
         analyses=spec.analyses,
         emitters=spec.emitters,
         core_extensions=spec.core_extensions,
+        methods=list(getattr(spec, "methods", []) or []),
+        fidelity=getattr(spec, "fidelity", "") or "",
     )
 
 
@@ -160,10 +172,13 @@ class _RegistryView:
                 builder=getattr(entry, "func", None),
                 module=getattr(entry, "module", ""),
                 default_n_steps=getattr(entry, "default_n_steps", None),
+                preferred_time=getattr(entry, "preferred_time", None),
                 visualizations=list(getattr(entry, "visualizations", []) or []),
                 analyses=list(getattr(entry, "analyses", []) or []),
                 emitters=list(getattr(entry, "emitters", []) or []),
                 core_extensions=list(getattr(entry, "core_extensions", []) or []),
+                methods=list(getattr(entry, "methods", []) or []),
+                fidelity=getattr(entry, "fidelity", "") or "",
             )
         _cs.register(spec)
 
@@ -190,8 +205,11 @@ def composite_generator(
     analyses: list[dict] | None = None,
     emitters: list[dict] | None = None,
     default_n_steps: int | None = None,
+    preferred_time: str | None = None,
     core_extensions: list[Callable[[Any], Any]] | None = None,
     default_state_ref: str | None = None,
+    methods: list[str] | None = None,
+    fidelity: str = "",
 ) -> Callable[[Callable[..., dict]], Callable[..., dict]]:
     """Decorator: register a doc-building function.
 
@@ -250,9 +268,25 @@ def composite_generator(
     ``steps`` pre-fill. It is NOT a composite-builder kwarg — runtime knobs
     are framework-owned and live next to the generator entry.
 
+    `preferred_time` (optional) is the composite's own run timescale as a
+    unit-bearing quantity string, e.g. ``"2 hours"`` / ``"500 years"`` — usually
+    coarser than its internal processes' per-step intervals. Like
+    ``default_n_steps`` it is a UI hint (shown in the Run window) and does not
+    change the engine, which still advances in steps.
+
     `default_state_ref` (optional) path to a pre-computed default-state
     artifact relative to the workspace root.  When present, ``CompositeSpec``
     can serve the state without re-running the builder.
+
+    `methods` (optional) is a list of short modeling-method tags describing
+    how this composite is built (e.g. ``["PHREEQC speciation",
+    "FiPy FVM transport"]``). Defaults to ``[]``.
+
+    `fidelity` (optional) is an honest label for what the composite actually
+    is: ``"real"`` when it wraps a genuine external simulator, or
+    ``"reproduction"`` for a coarse-grained hand-rolled model that is not a
+    wrapped engine. Defaults to ``""`` (undeclared). Both travel through to the
+    generator's ``GeneratorEntry`` so downstream UIs can report them honestly.
 
     `core_extensions` (optional) is a list of callables ``(core) -> core | None``
     that register the custom types/processes this generator's document
@@ -283,8 +317,11 @@ def composite_generator(
             analyses=analyses,
             emitters=validated_emitters,
             default_n_steps=default_n_steps,
+            preferred_time=preferred_time,
             core_extensions=core_extensions,
             default_state_ref=default_state_ref,
+            methods=methods,
+            fidelity=fidelity,
         )(fn)
         # Build + cache the GeneratorEntry NOW so that identity comparisons
         # (``fn._composite_generator_entry is _REGISTRY[spec_id]``) hold.
@@ -342,57 +379,6 @@ def emitter_defaults(fn_or_entry: Any) -> list[dict]:
         return list(fn_or_entry.get("emitters") or [])
     entry = getattr(fn_or_entry, "_composite_generator_entry", fn_or_entry)
     return list(getattr(entry, "emitters", []) or [])
-
-
-def _emitter_node_from_decl(decl: dict, *, run_id: str | None = None,
-                            out_dir: Any = None, registered=None,
-                            fallback: str = "local:RAMEmitter") -> dict:
-    """Materialise one ``emitters=`` declaration into a process-bigraph step node.
-
-    The declaration is the lightweight ``{address, config?, paths?}`` form; the
-    emit-schema + topology are computed here (they depend on the composite's
-    shape, so they aren't part of the declaration). Each ``paths`` entry (slash-
-    or dot-joined) becomes one ``config.emit`` column wired to that store;
-    ``global_time`` is always emitted so trajectories have a time axis and the
-    Step re-fires every tick. When the declared ``address`` isn't in
-    ``registered`` (the core's link registry), it degrades to ``fallback`` so
-    the composite still builds — the convention's RAMEmitter safety net.
-    """
-    address = decl.get("address") or fallback
-    name = address.split(":", 1)[-1]
-    if registered is not None and name not in registered:
-        address = fallback
-        name = address.split(":", 1)[-1]
-
-    emit_schema: dict = {}
-    inputs: dict = {}
-    for p in decl.get("paths") or []:
-        parts = [seg for seg in str(p).replace(".", "/").split("/") if seg]
-        if not parts:
-            continue
-        key = "_".join(parts)
-        emit_schema[key] = "node"
-        inputs[key] = parts
-    if "global_time" not in inputs:
-        inputs["global_time"] = ["global_time"]
-        emit_schema["global_time"] = "node"
-
-    config = dict(decl.get("config") or {})
-    config["emit"] = emit_schema
-    # Run-specific layering for hive-partitioned parquet sinks: a per-run out_dir
-    # + experiment_id partition. Applied to any *ParquetEmitter (the generic
-    # ParquetEmitter and workspace variants like DataFrameParquetEmitter), which
-    # understand these keys; other sinks keep their declared base config.
-    if name.endswith("ParquetEmitter"):
-        if out_dir is not None:
-            config["out_dir"] = str(out_dir)
-        if run_id is not None:
-            config.setdefault("partitioning_keys", ["experiment_id"])
-            md = dict(config.get("metadata") or {})
-            md.setdefault("experiment_id", run_id)
-            config["metadata"] = md
-
-    return {"_type": "step", "address": address, "config": config, "inputs": inputs}
 
 
 def install_default_emitters(state: dict, source: Any, *, run_id: str | None = None,

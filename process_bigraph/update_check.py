@@ -2,8 +2,8 @@
 
 A Composite setting ``check_updates`` in {off, record, raise}; off by default
 and zero-cost. When on, every update a Process or Step returns is checked at
-the same seam strict-contract checking uses (``_project_process_update``),
-before it is projected into global state. Three problems are reported:
+the update projector (``_project_process_update``), before it is projected
+into global state. Three problems are reported:
 
 ``undeclared_port``
     The update writes a port the edge does not declare in ``outputs()``.
@@ -28,7 +28,7 @@ before it is projected into global state. Three problems are reported:
     ``[(index, delta), ...]`` lists, dicts, scalars), a partial dict fits a
     struct-like port, and bounded types (``range``, ``nonnegative``) are not
     bounds-checked, because a negative change to a non-negative store is
-    ordinary. Bounds on the resulting value are ``contract_strict``'s job.
+    ordinary.
 
 Structural deltas -- any dict carrying an underscore-prefixed key such as
 ``_add``, ``_remove`` or ``_divide`` -- are not type-checked, because they are
