@@ -71,6 +71,9 @@ pip install process-bigraph
 A runnable five-minute tour of the core concepts. Every block below runs as-is
 against `process-bigraph ≥ 1.8.3`. Concepts explained in
 [`docs/concepts/composites-and-templates.md`](docs/concepts/composites-and-templates.md).
+How a process's outputs merge into shared stores — and the required per-port merge contract
+(absolute state → `overwrite[...]` vs flux/delta → additive) — is in
+[`docs/concepts/port-merge-contracts.md`](docs/concepts/port-merge-contracts.md).
 
 **1. A process wired into a composite over a shared store.** A composite is a `state`
 map of typed nodes; processes couple only by reading/writing shared stores.
