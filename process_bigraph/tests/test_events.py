@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from process_bigraph import Composite, allocate_core, events
-from process_bigraph.composite import Process
+from process_bigraph.composite import Process, Step
 
 
 # ---------------------------------------------------------------------------
@@ -712,3 +712,42 @@ def test_a_forked_child_writes_its_own_file(tmp_path, monkeypatch):
     files = {p.name: [json.loads(line)['event'] for line in p.read_text().splitlines()] for p in tmp_path.iterdir()}
     assert files[f'e-{os.getpid()}.jsonl'] == ['parent', 'parent-again']
     assert files[f'e-{child}.jsonl'] == ['child']
+
+
+class _StaleProbe(Step):
+    """Minimal top-level step for the stale-queued-step regression below."""
+    def inputs(self): return {'x': 'float'}
+    def outputs(self): return {'y': 'float'}
+    def update(self, state): return {'y': state['x'] * 2.0}
+
+
+def test_run_steps_skips_step_removed_mid_cascade():
+    """Regression: a step queued in the step cascade whose agent was removed
+    by an earlier structural step in the SAME cascade (a division emits
+    ``_remove`` on the mother) must be SKIPPED, not crash viewing a path that
+    no longer resolves.
+
+    Before the fix, ``run_steps`` called ``core.view`` on the stale path and
+    hit ``AttributeError: 'NoneType' object has no attribute 'get'`` —
+    ``traverse`` returns ``None`` for a path no longer in state. vEcoli
+    multi-generation runs crashed on the first emergent division in rich
+    medium for exactly this reason: ``agents/0/division`` removed the mother
+    while ``agents/0/shape_step`` was still queued in ``to_run``.
+    """
+    events.set_emitter(None)
+    core = allocate_core()
+    core.register_link('_StaleProbe', _StaleProbe)
+    composite = Composite({'state': {'agents': {'0': {
+        'x': 1.0, 'y': 0.0,
+        'probe': {'_type': 'step', 'address': 'local:_StaleProbe', 'config': {},
+                  'inputs': {'x': ['x']}, 'outputs': {'y': ['y']}}}}}}, core=core)
+    step_path = ('agents', '0', 'probe')
+    assert step_path in composite.step_paths            # step registered
+    composite.run_steps([step_path])                    # baseline: runs
+    assert composite.state['agents']['0']['y'] == 2.0
+
+    # The mother agent is removed mid-cascade (as a division's _remove does)
+    # while its probe step is still referenced by the step batch.
+    del composite.state['agents']['0']
+    composite.run_steps([step_path])                    # must not raise
+    assert composite.state['agents'] == {}

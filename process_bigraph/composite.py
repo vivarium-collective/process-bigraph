@@ -2734,6 +2734,12 @@ class Composite(Process):
                 # (called below, single-threaded) reconciles the Defers.
                 def _run_one(step_path):
                     step = get_path(self.state, step_path)
+                    if step is None:
+                        # Step removed by a structural update earlier in
+                        # this cascade (e.g. a division dropped the mother
+                        # whose shape_step was already queued). Skip it;
+                        # the daughters' steps run via the rebuilt network.
+                        return None
                     state = self._cached_view(step_path)
                     instance = step.get('instance')
                     # _view_resolved emits only port-key entries; no schema
@@ -2750,6 +2756,12 @@ class Composite(Process):
                 updates = []
                 for step_path in step_paths:
                     step = get_path(self.state, step_path)
+                    if step is None:
+                        # Step removed by a structural update earlier in
+                        # this cascade (e.g. a division dropped the mother
+                        # whose shape_step was already queued). Skip it;
+                        # the daughters' steps run via the rebuilt network.
+                        continue
                     # Use the precompiled view cache when possible. The
                     # direct core.view call falls back to view_ports which
                     # walks the wires every tick (~104 calls/sim_sec for
