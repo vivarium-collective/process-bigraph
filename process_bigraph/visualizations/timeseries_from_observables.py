@@ -205,7 +205,14 @@ def _load_runs(runs_db_path: str | None, sources: list[str], run_id: str = "") -
                     s = json.loads(hrow["state"]) if hrow["state"] else {}
                 except (json.JSONDecodeError, TypeError):
                     continue
-                for k, v in s.items():
+                def _flat(d, prefix=""):
+                    for k, v in d.items():
+                        key = f"{prefix}.{k}" if prefix else k
+                        if isinstance(v, dict):
+                            yield from _flat(v, key)
+                        else:
+                            yield key, v
+                for k, v in _flat(s):
                     observables.setdefault(k, []).append(v)
                 if "time" in s:
                     # Already captured under observables["time"]; mirror
