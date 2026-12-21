@@ -1739,6 +1739,15 @@ class Composite(Process):
             document = json.load(data)
             return cls(document, core=core)
 
+    def describe_contract(self):
+        """Derive this Composite's contract from its wiring and its edges' contracts
+        (design-by-contract Layer 2): requires on the outer input ports, ensures on
+        the outer output ports, the frame, promoted invariants, and obligations.
+        Returns a :class:`~process_bigraph.contract_wiring.CompositeContract`.
+        Requires a bigraph-schema that provides ``contract_discharge``."""
+        from process_bigraph.contract_wiring import derive_composite_contract
+        return derive_composite_contract(self)
+
     def clean_front(self, state):
         self.find_instance_paths(state)
 
