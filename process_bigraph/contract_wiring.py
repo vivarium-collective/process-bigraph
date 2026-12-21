@@ -20,7 +20,9 @@ import re
 
 from bigraph_schema.contract import resolve_contract
 from bigraph_schema.contract_expr import parse as _parse, names_in as _names_in
-from bigraph_schema.contract_discharge import audit_wiring
+# bigraph_schema.contract_discharge (the wire-discharge engine) is imported lazily
+# inside audit_composite so this module stays importable against a bigraph-schema
+# release that predates it; audit_composite raises a clear error if it is missing.
 
 
 def _resolve_wire(edge_path, wire):
@@ -75,7 +77,17 @@ def _restrict(expr, root, port_store):
 
 def audit_composite(composite):
     """Audit a live :class:`Composite`'s wiring. Returns a
-    :class:`bigraph_schema.contract_discharge.WiringReport`."""
+    :class:`bigraph_schema.contract_discharge.WiringReport`. Requires a
+    bigraph-schema that provides ``contract_discharge``."""
+    try:
+        from bigraph_schema.contract_discharge import audit_wiring
+    except ImportError as exc:  # pragma: no cover - exercised by the release gap
+        raise ImportError(
+            "audit_composite requires bigraph_schema.contract_discharge "
+            "(the wire-discharge engine); upgrade bigraph-schema to a version "
+            "that provides it."
+        ) from exc
+
     stores: dict = {}
 
     def _slot(store):

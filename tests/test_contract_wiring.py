@@ -2,10 +2,15 @@
 engine — extract each child's resolved contract conditions + its port→store wiring,
 restrict to the shared store, and classify discharged / composition_error /
 composite_precondition / unfed_input. Self-contained (own allocate_core)."""
+import pytest
 from process_bigraph import allocate_core, Composite, process
 from bigraph_schema.contract import ProcessContract, narrow_condition
 
 from process_bigraph.contract_wiring import audit_composite
+
+# The wire-discharge engine ships in bigraph-schema; skip until the installed
+# release provides it (process-bigraph pins bigraph-schema from PyPI).
+pytest.importorskip("bigraph_schema.contract_discharge")
 
 
 def _contract(face, conds):
