@@ -17,6 +17,7 @@ invents a wire obligation.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from bigraph_schema.contract import resolve_contract
 from bigraph_schema.contract_expr import parse as _parse, names_in as _names_in
@@ -75,6 +76,86 @@ def _restrict(expr, root, port_store):
     return (store, new_expr)
 
 
+def _restrict_any(expr, roots, port_store_by_root):
+    """``_restrict`` over each root in turn (first hit wins) — for a condition that
+    may reference either an input or an output port, such as an invariant."""
+    for root in roots:
+        found = _restrict(expr, root, port_store_by_root[root])
+        if found:
+            return found
+    return None
+
+
+def _outer_rewrite(expr, store, port, root):
+    """Rewrite a store variable back to a composite outer port, e.g. the store var
+    for ``('y',)`` to ``outputs.y_out`` — the inverse of ``_restrict``'s rewrite."""
+    return re.sub(re.escape(_store_var(store)) + r'(?![A-Za-z0-9_])',
+                  f'{root}.{port}', expr)
+
+
+def _extract(composite):
+    """Pull from a live Composite the per-store producer/consumer obligations
+    (store-var form), the per-store writer edges and their ensures, each edge's
+    invariant conditions mapped to a store, which stores are read vs written, and the
+    bridge store↔outer-port maps. Sound: a condition enters a store only when it
+    references exactly one wired port (see ``_restrict``)."""
+    stores: dict = {}
+    writers: dict = {}          # store -> {edge_path: [ensures expr]}
+    invariants: list = []       # [(store, expr)] in store-var form
+    read_stores: set = set()
+    written_stores: set = set()
+
+    def _slot(store):
+        return stores.setdefault(store, {'producers': [], 'consumers': []})
+
+    for edge_path, node in composite.edge_paths.items():
+        if not isinstance(node, dict):
+            continue
+        in_store = {port: _resolve_wire(edge_path, wire)
+                    for port, wire in (node.get('inputs') or {}).items()}
+        out_store = {port: _resolve_wire(edge_path, wire)
+                     for port, wire in (node.get('outputs') or {}).items()}
+        read_stores.update(in_store.values())
+        written_stores.update(out_store.values())
+        # Every edge that WRITES a store is a writer of it, independent of whether it
+        # carries a contract or any restrictable ensures — so a silent co-writer is
+        # never invisible to meet()/invariant promotion (which would then over-claim).
+        for store in out_store.values():
+            writers.setdefault(store, {}).setdefault(edge_path, [])
+        instance = node.get('instance')
+        contract = resolve_contract(instance) if instance is not None else None
+        if contract is None:
+            continue
+        by_root = {'inputs': in_store, 'outputs': out_store}
+        for cond in contract.conditions(kind='pre'):     # requires
+            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+            found = _restrict(expr, 'inputs', in_store)
+            if found:
+                _slot(found[0])['consumers'].append(found[1])
+        for cond in contract.conditions(kind='post'):    # ensures
+            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+            found = _restrict(expr, 'outputs', out_store)
+            if found:
+                _slot(found[0])['producers'].append(found[1])
+                writers.setdefault(found[0], {}).setdefault(edge_path, []).append(found[1])
+        for cond in contract.conditions(kind='invariant'):
+            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+            found = _restrict_any(expr, ('inputs', 'outputs'), by_root)
+            if found:
+                invariants.append(found)
+
+    bridge = composite.bridge or {}
+    bridge_in = {_resolve_wire((), wire): port
+                 for port, wire in (bridge.get('inputs') or {}).items()}
+    bridge_out = {_resolve_wire((), wire): port
+                  for port, wire in (bridge.get('outputs') or {}).items()}
+    return {
+        'stores': stores, 'writers': writers, 'invariants': invariants,
+        'read_stores': read_stores, 'written_stores': written_stores,
+        'bridge_in': bridge_in, 'bridge_out': bridge_out,
+    }
+
+
 def audit_composite(composite):
     """Audit a live :class:`Composite`'s wiring. Returns a
     :class:`bigraph_schema.contract_discharge.WiringReport`. Requires a
@@ -87,34 +168,87 @@ def audit_composite(composite):
             "(the wire-discharge engine); upgrade bigraph-schema to a version "
             "that provides it."
         ) from exc
+    ext = _extract(composite)
+    return audit_wiring(ext['stores'], bridge_inputs=set(ext['bridge_in']))
 
-    stores: dict = {}
 
-    def _slot(store):
-        return stores.setdefault(store, {'producers': [], 'consumers': []})
+@dataclass(frozen=True)
+class CompositeContract:
+    """The contract derived from a Composite's wiring (design-by-contract Layer 2).
 
-    for edge_path, node in composite.edge_paths.items():
-        instance = node.get('instance') if isinstance(node, dict) else None
-        if instance is None:
+    - ``requires``: obligations the environment must meet, on the composite's outer
+      input ports (undischarged bridge-input preconditions, pushed back).
+    - ``ensures``: guarantees the composite makes on its outer output ports (each
+      bridge-output store's writers met — the weakest common guarantee — pushed up).
+    - ``frame``: store paths the composite passes through unchanged (read, never written).
+    - ``invariants``: store predicates every writer preserves (store-var form).
+    - ``obligations``: error-severity findings — internal composition errors, unfed
+      inputs, and invariants asserted but not preserved.
+    """
+    requires: tuple
+    ensures: tuple
+    frame: tuple
+    invariants: tuple
+    obligations: tuple
+
+
+def derive_composite_contract(composite):
+    """Derive the :class:`CompositeContract` for a live Composite. Requires a
+    bigraph-schema that provides ``contract_discharge``."""
+    try:
+        from bigraph_schema.contract_discharge import audit_wiring, implies, meet
+    except ImportError as exc:  # pragma: no cover - exercised by the release gap
+        raise ImportError(
+            "derive_composite_contract requires bigraph_schema.contract_discharge "
+            "(the wire-discharge engine); upgrade bigraph-schema to a version "
+            "that provides it."
+        ) from exc
+
+    ext = _extract(composite)
+    writers, bridge_in, bridge_out = ext['writers'], ext['bridge_in'], ext['bridge_out']
+    report = audit_wiring(ext['stores'], bridge_inputs=set(bridge_in))
+
+    # requires: each pulled-up bridge-input precondition, mapped to its outer input port.
+    requires = set()
+    for finding in report.findings:
+        if finding['outcome'] != 'composite_precondition':
             continue
-        contract = resolve_contract(instance)
-        if contract is None:
-            continue
-        in_store = {port: _resolve_wire(edge_path, wire)
-                    for port, wire in (node.get('inputs') or {}).items()}
-        out_store = {port: _resolve_wire(edge_path, wire)
-                     for port, wire in (node.get('outputs') or {}).items()}
-        for cond in contract.conditions(kind='pre'):     # requires
-            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
-            found = _restrict(expr, 'inputs', in_store)
-            if found:
-                _slot(found[0])['consumers'].append(found[1])
-        for cond in contract.conditions(kind='post'):    # ensures
-            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
-            found = _restrict(expr, 'outputs', out_store)
-            if found:
-                _slot(found[0])['producers'].append(found[1])
+        port = bridge_in.get(finding['store'])
+        if port is not None:
+            requires.add(_outer_rewrite(finding['expr'], finding['store'], port, 'inputs'))
 
-    bridge_inputs = {_resolve_wire((), wire)
-                     for wire in ((composite.bridge or {}).get('inputs') or {}).values()}
-    return audit_wiring(stores, bridge_inputs=bridge_inputs)
+    # ensures: per bridge-output store, the writers' met guarantee on the outer port.
+    ensures = set()
+    for store, port in bridge_out.items():
+        writer_map = writers.get(store)
+        if not writer_map:
+            continue
+        for expr in meet(list(writer_map.values())):
+            ensures.add(_outer_rewrite(expr, store, port, 'outputs'))
+
+    # frame: stores read but never written — passed through unchanged.
+    frame = tuple(sorted(ext['read_stores'] - ext['written_stores']))
+
+    # invariants: a store predicate every writer's ensures preserves is promoted;
+    # one asserted but not preserved by some writer is an obligation.
+    obligations = [f for f in report.findings if f['severity'] == 'error']
+    invariants = set()
+    for store, inv_expr in ext['invariants']:
+        writer_map = writers.get(store)
+        if not writer_map:
+            continue  # no writer here -> preservation unestablished; do not promote (sound)
+        preserved = all(any(implies(e, inv_expr) for e in exprs)
+                        for exprs in writer_map.values())
+        if preserved:
+            invariants.add(inv_expr)
+        else:
+            obligations.append({'store': store, 'expr': inv_expr,
+                                'outcome': 'invariant_not_preserved', 'severity': 'error'})
+
+    return CompositeContract(
+        requires=tuple(sorted(requires)),
+        ensures=tuple(sorted(ensures)),
+        frame=frame,
+        invariants=tuple(sorted(invariants)),
+        obligations=tuple(obligations),
+    )
