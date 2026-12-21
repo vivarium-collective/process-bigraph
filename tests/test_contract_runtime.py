@@ -64,6 +64,31 @@ def test_off_by_default_does_not_check(monkeypatch):
     sim.run(1.0)  # no raise, no enforcement
 
 
+def test_array_port_ensures_does_not_crash_and_checks_elementwise(monkeypatch):
+    # Simulation ports commonly hold numpy arrays — enforcement must evaluate the
+    # contract elementwise, not crash on bool(array).
+    np = pytest.importorskip('numpy')
+    monkeypatch.setenv('VIVARIUM_WORKBENCH_CONTRACTS', 'enforce')
+
+    def _sim(values):
+        @process(inputs={"m": "list[float]"}, outputs={"m": "list[float]"})
+        def _P(state, interval):
+            return {"m": np.array(values)}
+        _P.contract = _contract({'inputs': {'m': 'list[float]'}, 'outputs': {'m': 'list[float]'}},
+                                [('post', 'all(outputs.m >= 0)')])
+        core = allocate_core()
+        core.register_link("P", _P)
+        doc = {"state": {"m": [0.0, 0.0],
+                         "p": {"_type": "process", "address": "local:P", "config": {},
+                               "interval": 1.0, "inputs": {"m": ["m"]}, "outputs": {"m": ["m"]}}}}
+        return Composite(doc, core=core)
+
+    _sim([1.0, 2.0]).run(1.0)  # all >= 0 → no crash, no violation
+    with pytest.raises(ContractViolation) as excinfo:
+        _sim([1.0, -2.0]).run(1.0)
+    assert excinfo.value.kind == 'ensures'
+
+
 def test_enforce_raises_on_ensures_violation(monkeypatch):
     monkeypatch.setenv('VIVARIUM_WORKBENCH_CONTRACTS', 'enforce')
 
