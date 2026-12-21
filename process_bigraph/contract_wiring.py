@@ -105,6 +105,7 @@ def _extract(composite):
     read_stores: set = set()
     written_stores: set = set()
     costs: dict = {}            # edge_path -> cost dict (declared performance profile)
+    edge_count: int = 0         # total real edges (for cost completeness, not just declarers)
 
     def _slot(store):
         return stores.setdefault(store, {'producers': [], 'consumers': []})
@@ -112,6 +113,7 @@ def _extract(composite):
     for edge_path, node in composite.edge_paths.items():
         if not isinstance(node, dict):
             continue
+        edge_count += 1
         in_store = {port: _resolve_wire(edge_path, wire)
                     for port, wire in (node.get('inputs') or {}).items()}
         out_store = {port: _resolve_wire(edge_path, wire)
@@ -158,17 +160,25 @@ def _extract(composite):
         'stores': stores, 'writers': writers, 'invariants': invariants,
         'read_stores': read_stores, 'written_stores': written_stores,
         'bridge_in': bridge_in, 'bridge_out': bridge_out, 'costs': costs,
+        'edge_count': edge_count,
     }
 
 
-def _sum_cost(costs):
+def _sum_cost(costs, total_edges):
     """Roll a composite's per-edge cost annotations into one profile. Cost SUMS
-    along the dataflow (unlike ensures, which discharge): ``per_step_seconds`` is
-    summed; ``parallelizable``/``releases_gil`` are AND-ed (a composite has the
-    property only if every declaring edge does); the per-edge breakdown is kept
-    under ``terms`` so nothing symbolic (e.g. ``complexity``) is lost. Empty when
-    no edge declares a cost. Per-step sum is schedule-unweighted — edges running
-    at different intervals are not yet scaled by their step count."""
+    along the dataflow (unlike ensures, which discharge); the per-edge breakdown is
+    kept under ``terms`` so nothing symbolic (e.g. ``complexity``) is lost. Empty
+    when no edge declares a cost.
+
+    Soundness: a boolean flag (``parallelizable``/``releases_gil``) is a UNIVERSAL
+    claim over every edge, so it is reported ONLY when every one of the composite's
+    ``total_edges`` declares it (then AND-ed); an edge that is silent, un-profiled,
+    or contract-less leaves the flag UNKNOWN and it is omitted — never reported True
+    on partial evidence (the silent-co-writer over-claim the ensures/meet aggregation
+    was fixed for). ``per_step_seconds`` is a sum over the edges that declare it: a
+    genuine lower bound, marked ``per_step_seconds_partial`` when not every edge
+    contributed. The sum is also schedule-unweighted — edges running at different
+    intervals are not yet scaled by their step count."""
     if not costs:
         return {}
     agg = {'terms': dict(costs)}
@@ -177,9 +187,10 @@ def _sum_cost(costs):
                and not isinstance(c.get('per_step_seconds'), bool)]
     if seconds:
         agg['per_step_seconds'] = sum(seconds)
+        agg['per_step_seconds_partial'] = len(seconds) != total_edges
     for flag in ('parallelizable', 'releases_gil'):
         votes = [c[flag] for c in costs.values() if isinstance(c.get(flag), bool)]
-        if votes:
+        if votes and len(votes) == total_edges:  # fully known across every edge
             agg[flag] = all(votes)
     return agg
 
@@ -282,5 +293,5 @@ def derive_composite_contract(composite):
         frame=frame,
         invariants=tuple(sorted(invariants)),
         obligations=tuple(obligations),
-        cost=_sum_cost(ext['costs']),
+        cost=_sum_cost(ext['costs'], ext['edge_count']),
     )
