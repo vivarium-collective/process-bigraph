@@ -3686,6 +3686,21 @@ class Composite(Process):
             raise
         dt = _time.monotonic() - t0
         self.process_update_time += dt
+        # Opt-in runtime contract enforcement (design-by-contract Layer 3), gated by
+        # the VIVARIUM_WORKBENCH_CONTRACTS env var — off by default, so this is one
+        # cached comparison on the hot path. Checks requires against the input view
+        # and ensures against the value just returned.
+        mode = getattr(self, '_contract_mode', None)
+        if mode is None:
+            from process_bigraph.contract_runtime import contract_mode
+            mode = self._contract_mode = contract_mode()
+        if mode != 'off':
+            enforcer = getattr(self, '_contract_enforcer', None)
+            if enforcer is None:
+                from process_bigraph.contract_runtime import ContractEnforcer
+                enforcer = self._contract_enforcer = ContractEnforcer(mode)
+            from process_bigraph.contract_runtime import enforce_process_contracts
+            enforce_process_contracts(self, process, path, clean_state, update, enforcer)
         # Per-process attribution is opt-in (a dict write on the hot path);
         # the aggregate ``process_update_time`` above is always collected.
         # Same benign race as ``process_update_time`` under parallel dispatch —
