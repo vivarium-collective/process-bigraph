@@ -17,7 +17,7 @@ invents a wire obligation.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from bigraph_schema.contract import resolve_contract
 from bigraph_schema.contract_expr import parse as _parse, names_in as _names_in
@@ -104,6 +104,7 @@ def _extract(composite):
     invariants: list = []       # [(store, expr)] in store-var form
     read_stores: set = set()
     written_stores: set = set()
+    costs: dict = {}            # edge_path -> cost dict (declared performance profile)
 
     def _slot(store):
         return stores.setdefault(store, {'producers': [], 'consumers': []})
@@ -126,6 +127,10 @@ def _extract(composite):
         contract = resolve_contract(instance) if instance is not None else None
         if contract is None:
             continue
+        # cost is read via getattr so an older bigraph-schema without the field is fine
+        edge_cost = getattr(contract, 'cost', None)
+        if isinstance(edge_cost, dict) and edge_cost:
+            costs[edge_path] = dict(edge_cost)
         by_root = {'inputs': in_store, 'outputs': out_store}
         for cond in contract.conditions(kind='pre'):     # requires
             expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
@@ -152,8 +157,31 @@ def _extract(composite):
     return {
         'stores': stores, 'writers': writers, 'invariants': invariants,
         'read_stores': read_stores, 'written_stores': written_stores,
-        'bridge_in': bridge_in, 'bridge_out': bridge_out,
+        'bridge_in': bridge_in, 'bridge_out': bridge_out, 'costs': costs,
     }
+
+
+def _sum_cost(costs):
+    """Roll a composite's per-edge cost annotations into one profile. Cost SUMS
+    along the dataflow (unlike ensures, which discharge): ``per_step_seconds`` is
+    summed; ``parallelizable``/``releases_gil`` are AND-ed (a composite has the
+    property only if every declaring edge does); the per-edge breakdown is kept
+    under ``terms`` so nothing symbolic (e.g. ``complexity``) is lost. Empty when
+    no edge declares a cost. Per-step sum is schedule-unweighted — edges running
+    at different intervals are not yet scaled by their step count."""
+    if not costs:
+        return {}
+    agg = {'terms': dict(costs)}
+    seconds = [c['per_step_seconds'] for c in costs.values()
+               if isinstance(c.get('per_step_seconds'), (int, float))
+               and not isinstance(c.get('per_step_seconds'), bool)]
+    if seconds:
+        agg['per_step_seconds'] = sum(seconds)
+    for flag in ('parallelizable', 'releases_gil'):
+        votes = [c[flag] for c in costs.values() if isinstance(c.get(flag), bool)]
+        if votes:
+            agg[flag] = all(votes)
+    return agg
 
 
 def audit_composite(composite):
@@ -184,12 +212,15 @@ class CompositeContract:
     - ``invariants``: store predicates every writer preserves (store-var form).
     - ``obligations``: error-severity findings — internal composition errors, unfed
       inputs, and invariants asserted but not preserved.
+    - ``cost``: the rolled-up performance profile (summed per-step cost, AND-ed flags,
+      per-edge ``terms``); empty when no edge declares a cost. See :func:`_sum_cost`.
     """
     requires: tuple
     ensures: tuple
     frame: tuple
     invariants: tuple
     obligations: tuple
+    cost: dict = field(default_factory=dict)
 
 
 def derive_composite_contract(composite):
@@ -251,4 +282,5 @@ def derive_composite_contract(composite):
         frame=frame,
         invariants=tuple(sorted(invariants)),
         obligations=tuple(obligations),
+        cost=_sum_cost(ext['costs']),
     )
