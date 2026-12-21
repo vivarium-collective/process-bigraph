@@ -36,6 +36,15 @@ def _resolve_wire(edge_path, wire):
     return tuple(base)
 
 
+def _subst_tol(expr, tol):
+    """Substitute a condition's numeric ``tol`` for the bare ``tol`` symbol, so the
+    discharge engine reasons over the real tolerance (``>= -tol`` with tol=1e-9 →
+    ``>= -1e-09``) instead of treating ``tol`` as a shared opaque constant — each
+    condition carries its own tol. Matches bare ``tol`` only (not a ``.tol`` path
+    segment or a longer identifier)."""
+    return re.sub(r'(?<![\w.])tol(?![\w])', repr(float(tol)), expr)
+
+
 def _store_var(store):
     """A canonical, parseable expression variable for a store path, shared by every
     condition restricted to that store so they compare on the same ``(reducer, path)``."""
@@ -84,11 +93,13 @@ def audit_composite(composite):
         out_store = {port: _resolve_wire(edge_path, wire)
                      for port, wire in (node.get('outputs') or {}).items()}
         for cond in contract.conditions(kind='pre'):     # requires
-            found = _restrict(cond.get('expr', ''), 'inputs', in_store)
+            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+            found = _restrict(expr, 'inputs', in_store)
             if found:
                 _slot(found[0])['consumers'].append(found[1])
         for cond in contract.conditions(kind='post'):    # ensures
-            found = _restrict(cond.get('expr', ''), 'outputs', out_store)
+            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+            found = _restrict(expr, 'outputs', out_store)
             if found:
                 _slot(found[0])['producers'].append(found[1])
 
