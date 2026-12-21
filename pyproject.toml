@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "process-bigraph"
-version = "1.11.3"
+version = "1.12.0"
 description = "protocol and execution for compositional systems biology"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,8 +15,10 @@ dependencies = [
     # 1.4.2 first moved the bundle Parquet writer (_save_array_parquet) into
     # bigraph-schema (layer inversion); process-bigraph no longer ships it,
     # so save_bundle needs a schema that owns it.
-    # >=1.7.0 required: contract_expr module (parse, names_in, evaluate, ExprError)
-    "bigraph-schema>=1.8.1",
+    # >=1.10.0 required: the design-by-contract stack that contract_wiring /
+    # contract_runtime import -- contract (requires/ensures/cost), contract_discharge
+    # (discharge/meet), and contract_expr (parse, names_in, evaluate).
+    "bigraph-schema>=1.10.0",
     # process_bigraph/protocols/rest.py imports it at module level, and
     # process_bigraph.protocols imports rest -- so every `register_types`
     # caller needs it, not only REST users. Undeclared, it was found missing
