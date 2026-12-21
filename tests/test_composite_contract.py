@@ -90,6 +90,62 @@ def test_ensures_meet_of_two_writers_is_the_weaker_guarantee():
     assert 'outputs.y_out >= 5.0' not in cc.ensures
 
 
+def test_ensures_not_overclaimed_when_a_co_writer_has_no_ensures():
+    # `a` writes store y guaranteeing y >= 0; `b` ALSO writes y with NO ensures
+    # (it sets y = -999). The composite must NOT guarantee y_out >= 0.
+    @process(inputs={"x": "float"}, outputs={"y": "float"})
+    def _A(state, interval):
+        return {"y": 1.0}
+    _A.contract = _contract({'inputs': {'x': 'float'}, 'outputs': {'y': 'float'}},
+                            [('post', 'outputs.y >= 0')])
+
+    @process(inputs={"x": "float"}, outputs={"y": "float"})
+    def _B(state, interval):
+        return {"y": -999.0}
+    _B.contract = _contract({'inputs': {'x': 'float'}, 'outputs': {'y': 'float'}}, [])
+
+    core = allocate_core()
+    core.register_link("A", _A)
+    core.register_link("B", _B)
+    doc = {
+        "bridge": {"inputs": {}, "outputs": {"y_out": ["y"]}},
+        "state": {"x": 0.0, "y": 0.0,
+                  "a": {"_type": "process", "address": "local:A", "config": {},
+                        "inputs": {"x": ["x"]}, "outputs": {"y": ["y"]}},
+                  "b": {"_type": "process", "address": "local:B", "config": {},
+                        "inputs": {"x": ["x"]}, "outputs": {"y": ["y"]}}},
+    }
+    cc = derive_composite_contract(Composite(doc, core=core))
+    assert cc.ensures == ()
+
+
+def test_invariant_not_promoted_when_a_co_writer_has_no_ensures():
+    # `w` writes y (ensures y>=0, invariant y>=0); `b` also writes y with no ensures.
+    @process(inputs={"y": "float"}, outputs={"y": "float"})
+    def _W(state, interval):
+        return {"y": 1.0}
+    _W.contract = _contract(
+        {'inputs': {'y': 'float'}, 'outputs': {'y': 'float'}},
+        [('post', 'outputs.y >= 0'), ('invariant', 'inputs.y >= 0')])
+
+    @process(inputs={"x": "float"}, outputs={"y": "float"})
+    def _B(state, interval):
+        return {"y": -999.0}
+    _B.contract = _contract({'inputs': {'x': 'float'}, 'outputs': {'y': 'float'}}, [])
+
+    core = allocate_core()
+    core.register_link("W", _W)
+    core.register_link("B", _B)
+    doc = {"state": {"x": 0.0, "y": 0.0,
+                     "w": {"_type": "process", "address": "local:W", "config": {},
+                           "inputs": {"y": ["y"]}, "outputs": {"y": ["y"]}},
+                     "b": {"_type": "process", "address": "local:B", "config": {},
+                           "inputs": {"x": ["x"]}, "outputs": {"y": ["y"]}}}}
+    cc = derive_composite_contract(Composite(doc, core=core))
+    assert 'store.y >= 0' not in cc.invariants
+    assert [o for o in cc.obligations if o.get('outcome') == 'invariant_not_preserved']
+
+
 def test_invariant_promoted_when_every_writer_preserves_it():
     @process(inputs={"y": "float"}, outputs={"y": "float"})
     def _W(state, interval):

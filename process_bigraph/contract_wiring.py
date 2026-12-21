@@ -109,11 +109,7 @@ def _extract(composite):
         return stores.setdefault(store, {'producers': [], 'consumers': []})
 
     for edge_path, node in composite.edge_paths.items():
-        instance = node.get('instance') if isinstance(node, dict) else None
-        if instance is None:
-            continue
-        contract = resolve_contract(instance)
-        if contract is None:
+        if not isinstance(node, dict):
             continue
         in_store = {port: _resolve_wire(edge_path, wire)
                     for port, wire in (node.get('inputs') or {}).items()}
@@ -121,6 +117,15 @@ def _extract(composite):
                      for port, wire in (node.get('outputs') or {}).items()}
         read_stores.update(in_store.values())
         written_stores.update(out_store.values())
+        # Every edge that WRITES a store is a writer of it, independent of whether it
+        # carries a contract or any restrictable ensures — so a silent co-writer is
+        # never invisible to meet()/invariant promotion (which would then over-claim).
+        for store in out_store.values():
+            writers.setdefault(store, {}).setdefault(edge_path, [])
+        instance = node.get('instance')
+        contract = resolve_contract(instance) if instance is not None else None
+        if contract is None:
+            continue
         by_root = {'inputs': in_store, 'outputs': out_store}
         for cond in contract.conditions(kind='pre'):     # requires
             expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
