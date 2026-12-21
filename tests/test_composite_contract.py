@@ -200,3 +200,113 @@ def test_describe_contract_method_returns_the_triple():
     cc = Composite(doc, core=core).describe_contract()
     assert isinstance(cc, CompositeContract)
     assert 'outputs.y_out >= 0.0' in cc.ensures
+
+
+def _cost_composite():
+    """Two independent edges, each writing its own store, each carrying a cost
+    annotation — a minimal fixture for the composite cost roll-up."""
+    from bigraph_schema.contract import annotate_cost
+
+    @process(inputs={"x": "float"}, outputs={"y": "float"})
+    def _A(state, interval):
+        return {"y": 1.0}
+    _A.contract = annotate_cost(
+        _contract({'inputs': {'x': 'float'}, 'outputs': {'y': 'float'}},
+                  [('post', 'outputs.y >= 0')]),
+        per_step_seconds=0.01, complexity='O(n)', parallelizable=True, releases_gil=True)
+
+    @process(inputs={"x": "float"}, outputs={"z": "float"})
+    def _B(state, interval):
+        return {"z": 1.0}
+    _B.contract = annotate_cost(
+        _contract({'inputs': {'x': 'float'}, 'outputs': {'z': 'float'}}, []),
+        per_step_seconds=0.02, parallelizable=False, releases_gil=True)
+
+    core = allocate_core()
+    core.register_link("A", _A)
+    core.register_link("B", _B)
+    doc = {
+        "bridge": {"inputs": {}, "outputs": {}},
+        "state": {"x": 0.0, "y": 0.0, "z": 0.0,
+                  "a": {"_type": "process", "address": "local:A", "config": {},
+                        "inputs": {"x": ["x"]}, "outputs": {"y": ["y"]}},
+                  "b": {"_type": "process", "address": "local:B", "config": {},
+                        "inputs": {"x": ["x"]}, "outputs": {"z": ["z"]}}},
+    }
+    return Composite(doc, core=core)
+
+
+def test_composite_cost_sums_per_step_seconds_and_ands_the_flags():
+    cc = derive_composite_contract(_cost_composite())
+    # per_step_seconds is summed across edges
+    assert cc.cost['per_step_seconds'] == 0.03
+    # parallelizable: a composite is parallelizable only if EVERY edge is (AND)
+    assert cc.cost['parallelizable'] is False
+    # releases_gil: both edges release it (AND)
+    assert cc.cost['releases_gil'] is True
+
+
+def test_composite_cost_keeps_a_per_edge_breakdown():
+    cc = derive_composite_contract(_cost_composite())
+    assert set(cc.cost['terms']) == {('a',), ('b',)}
+    assert cc.cost['terms'][('a',)]['complexity'] == 'O(n)'
+
+
+def test_composite_with_no_declared_cost_has_empty_cost():
+    @process(inputs={"x": "float"}, outputs={"y": "float"})
+    def _P(state, interval):
+        return {"y": 1.0}
+    _P.contract = _contract({'inputs': {'x': 'float'}, 'outputs': {'y': 'float'}},
+                            [('post', 'outputs.y >= 0')])
+    core = allocate_core()
+    core.register_link("P", _P)
+    doc = {
+        "bridge": {"inputs": {}, "outputs": {}},
+        "state": {"x": 0.0, "y": 0.0,
+                  "p": {"_type": "process", "address": "local:P", "config": {},
+                        "inputs": {"x": ["x"]}, "outputs": {"y": ["y"]}}},
+    }
+    cc = derive_composite_contract(Composite(doc, core=core))
+    assert cc.cost == {}
+
+
+def test_composite_flag_omitted_when_an_edge_is_silent_and_seconds_marked_partial():
+    """A boolean flag is a UNIVERSAL claim over every edge, so an edge that is silent
+    (or carries no cost at all) makes it UNKNOWN — the composite must not report it
+    True (the silent-co-writer over-claim the ensures/meet aggregation was fixed for).
+    A summed seconds total over only some edges is a lower bound, flagged partial."""
+    from bigraph_schema.contract import annotate_cost
+
+    @process(inputs={"x": "float"}, outputs={"y": "float"})
+    def _A(state, interval):
+        return {"y": 1.0}
+    _A.contract = annotate_cost(
+        _contract({'inputs': {'x': 'float'}, 'outputs': {'y': 'float'}},
+                  [('post', 'outputs.y >= 0')]),
+        per_step_seconds=0.01, parallelizable=True, releases_gil=True)
+
+    # edge b has a contract but declares NO cost at all -> a real, un-profiled edge
+    @process(inputs={"x": "float"}, outputs={"z": "float"})
+    def _B(state, interval):
+        return {"z": 1.0}
+    _B.contract = _contract({'inputs': {'x': 'float'}, 'outputs': {'z': 'float'}}, [])
+
+    core = allocate_core()
+    core.register_link("A", _A)
+    core.register_link("B", _B)
+    doc = {
+        "bridge": {"inputs": {}, "outputs": {}},
+        "state": {"x": 0.0, "y": 0.0, "z": 0.0,
+                  "a": {"_type": "process", "address": "local:A", "config": {},
+                        "inputs": {"x": ["x"]}, "outputs": {"y": ["y"]}},
+                  "b": {"_type": "process", "address": "local:B", "config": {},
+                        "inputs": {"x": ["x"]}, "outputs": {"z": ["z"]}}},
+    }
+    cc = derive_composite_contract(Composite(doc, core=core))
+    # flags are UNKNOWN (only 1 of 2 edges declares them) -> not reported, never True
+    assert 'parallelizable' not in cc.cost
+    assert 'releases_gil' not in cc.cost
+    # seconds is a lower bound over the declaring edge, explicitly marked partial
+    assert cc.cost['per_step_seconds'] == 0.01
+    assert cc.cost['per_step_seconds_partial'] is True
+    assert set(cc.cost['terms']) == {('a',)}
