@@ -15,7 +15,6 @@ from __future__ import annotations
 import re
 import json
 import logging
-import importlib
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Callable, Any
@@ -227,12 +226,17 @@ def substitute_parameters(state, params, overrides=None, core=None):
     return _resolve_value(state, params, overrides, core)
 
 
-def _resolve_builder(builder, module):
-    """Resolve a builder callable; a dotted ``pkg.mod:fn`` string is imported."""
+def _resolve_builder(builder, module, core=None):
+    """Resolve a builder callable; a dotted ``pkg.mod:fn`` string is imported.
+
+    The import is gated by the bigraph-schema allowlist (GHSA-4985-344h-4qmm) so a
+    document-supplied builder cannot name an arbitrary module; pass ``core`` to
+    honor the resolving core's registered/allowed modules."""
     if callable(builder):
         return builder
+    from bigraph_schema import safe_import
     mod_name, _, qual = str(builder).partition(":")
-    mod = importlib.import_module(mod_name or module)
+    mod = safe_import(mod_name or module, sink='composite builder', core=core)
     obj = mod
     for part in qual.split("."):
         obj = getattr(obj, part)
@@ -404,7 +408,7 @@ class CompositeSpec:
                 "state": substitute_parameters(self.state, self.parameters, overrides, core),
             }
         else:
-            fn = _resolve_builder(self.builder, self.module)
+            fn = _resolve_builder(self.builder, self.module, core=core)
             doc = fn(core=core, **self._merged_params(overrides))
 
         doc = self._with_global_time_precision(doc)
