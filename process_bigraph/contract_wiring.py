@@ -76,6 +76,47 @@ def _restrict(expr, root, port_store):
     return (store, new_expr)
 
 
+def _restrict_multistore(expr, root, port_store):
+    """Rewrite a condition relating SEVERAL of ``root``'s ports (a conservation law
+    such as ``outputs.a + outputs.b == 0``) to their stores, returning
+    ``(store_set, new_expr)`` where ``store_set`` is the sorted tuple of the distinct
+    store paths it touches and ``new_expr`` is in store-var form.
+
+    ``None`` unless every referenced path is a ``<root>.<port>`` that wires to a store
+    and at least TWO distinct stores are involved — so a single-store or single-port
+    condition is left to :func:`_restrict`, and a config/state or cross-root reference
+    is dropped rather than forced, keeping the extraction sound (it never invents a
+    wire obligation)."""
+    try:
+        ast = _parse(expr)
+    except Exception:  # noqa: BLE001
+        return None
+    paths = _names_in(ast)
+    if not paths or any(len(p) <= 1 or p[0] != root for p in paths):
+        return None
+    ports = {p[1] for p in paths}
+    port_to_store = {}
+    for port in ports:
+        store = port_store.get(port)
+        if store is None:
+            return None
+        port_to_store[port] = store
+    store_set = tuple(sorted(set(port_to_store.values())))
+    if len(store_set) < 2:
+        return None
+    new_expr = expr
+    for port, store in port_to_store.items():
+        new_expr = re.sub(rf'\b{re.escape(root)}\.{re.escape(port)}(?![A-Za-z0-9_])',
+                          _store_var(store), new_expr)
+    return (store_set, new_expr)
+
+
+def _is_store_set(key):
+    """True if a ``stores``/``writers`` key is a multi-store SET (a tuple of store
+    paths, each itself a tuple) rather than a single store path (a tuple of segments)."""
+    return bool(key) and all(isinstance(seg, tuple) for seg in key)
+
+
 def _restrict_any(expr, roots, port_store_by_root):
     """``_restrict`` over each root in turn (first hit wins) — for a condition that
     may reference either an input or an output port, such as an invariant."""
@@ -136,12 +177,14 @@ def _extract(composite):
         by_root = {'inputs': in_store, 'outputs': out_store}
         for cond in contract.conditions(kind='pre'):     # requires
             expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
-            found = _restrict(expr, 'inputs', in_store)
+            found = _restrict(expr, 'inputs', in_store) \
+                or _restrict_multistore(expr, 'inputs', in_store)
             if found:
                 _slot(found[0])['consumers'].append(found[1])
         for cond in contract.conditions(kind='post'):    # ensures
             expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
-            found = _restrict(expr, 'outputs', out_store)
+            found = _restrict(expr, 'outputs', out_store) \
+                or _restrict_multistore(expr, 'outputs', out_store)
             if found:
                 _slot(found[0])['producers'].append(found[1])
                 writers.setdefault(found[0], {}).setdefault(edge_path, []).append(found[1])
@@ -267,6 +310,21 @@ def derive_composite_contract(composite):
             continue
         for expr in meet(list(writer_map.values())):
             ensures.add(_outer_rewrite(expr, store, port, 'outputs'))
+
+    # conservation ensures: a multi-store relation the writers guarantee is surfaced on
+    # the outer ports when EVERY store it touches is a bridge output (else it stays
+    # internal — sound: a relation reaching a non-exposed store is not a composite
+    # guarantee). Each store var is rewritten back to its own outer port.
+    for store_set, writer_map in writers.items():
+        if not _is_store_set(store_set) or not writer_map:
+            continue
+        if not all(store in bridge_out for store in store_set):
+            continue
+        for expr in meet(list(writer_map.values())):
+            outer = expr
+            for store in store_set:
+                outer = _outer_rewrite(outer, store, bridge_out[store], 'outputs')
+            ensures.add(outer)
 
     # frame: stores read but never written — passed through unchanged.
     frame = tuple(sorted(ext['read_stores'] - ext['written_stores']))
