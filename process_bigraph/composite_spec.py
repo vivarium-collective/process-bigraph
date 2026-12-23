@@ -234,13 +234,15 @@ def _resolve_builder(builder, module, core=None):
     honor the resolving core's registered/allowed modules."""
     if callable(builder):
         return builder
-    from bigraph_schema import safe_import
+    from bigraph_schema import safe_import, check_resolved
     mod_name, _, qual = str(builder).partition(":")
     mod = safe_import(mod_name or module, sink='composite builder', core=core)
     obj = mod
     for part in qual.split("."):
         obj = getattr(obj, part)
-    return obj
+    # Re-check the drilled-into object's origin: a ``:qual`` can walk from an
+    # allowed module into a re-exported stdlib callable (GHSA-4985-344h-4qmm).
+    return check_resolved(obj, sink='composite builder', core=core)
 
 
 def _iter_edge_intervals(node):

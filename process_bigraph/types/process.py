@@ -506,6 +506,9 @@ def realize(core, schema: SharedProcess, state, path=()):
         module_path, class_name = address[7:].rsplit('.', 1)
         mod = core.safe_import(module_path, sink='process address')
         cls = getattr(mod, class_name)
+        # Re-check origin: the ``.Class`` drill-in can reach a re-exported
+        # stdlib class, refused before it is instantiated (GHSA-4985-344h-4qmm).
+        core.check_resolved(cls, sink='process address')
     else:
         return schema, state, []
 
