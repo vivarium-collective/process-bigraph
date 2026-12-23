@@ -6,7 +6,6 @@ Schema type definitions and method specializations for process-bigraph.
 This module extends bigraph_schema by defining new schema node classes used by process-bigraph.
 """
 
-import importlib
 import threading
 import typing
 import numpy as np
@@ -500,10 +499,12 @@ def realize(core, schema: SharedProcess, state, path=()):
     if address is None:
         return schema, state, []
 
-    # Import the class from address (``local:!module.Class``)
+    # Import the class from address (``local:!module.Class``). Gated by the
+    # bigraph-schema import allowlist (GHSA-4985-344h-4qmm): a document cannot
+    # name an arbitrary module here.
     if isinstance(address, str) and address.startswith('local:!'):
         module_path, class_name = address[7:].rsplit('.', 1)
-        mod = importlib.import_module(module_path)
+        mod = core.safe_import(module_path, sink='process address')
         cls = getattr(mod, class_name)
     else:
         return schema, state, []
