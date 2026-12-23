@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "process-bigraph"
-version = "1.13.0"
+version = "1.13.1"
 description = "protocol and execution for compositional systems biology"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,9 +18,11 @@ dependencies = [
     # >=1.10.0 required: the design-by-contract stack that contract_wiring /
     # contract_runtime import -- contract (requires/ensures/cost), contract_discharge
     # (discharge/meet), and contract_expr (parse, names_in, evaluate).
-    # >=1.11.0 required: the shared import gate (core.safe_import / allow_import,
-    # GHSA-4985-344h-4qmm) that this package's address-import allowlist builds on.
-    "bigraph-schema>=1.11.0",
+    # >=1.11.1 required: the shared import gate (core.safe_import / allow_import
+    # AND core.check_resolved, GHSA-4985-344h-4qmm) that this package's
+    # address-import allowlist builds on. 1.11.1 added check_resolved, which
+    # closes the re-export/drill-in bypass the builder/address sinks call here.
+    "bigraph-schema>=1.11.1",
     # process_bigraph/protocols/rest.py imports it at module level, and
     # process_bigraph.protocols imports rest -- so every `register_types`
     # caller needs it, not only REST users. Undeclared, it was found missing
