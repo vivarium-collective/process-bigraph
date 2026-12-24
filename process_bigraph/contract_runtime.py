@@ -48,6 +48,8 @@ class ContractEnforcer:
     def __init__(self, mode='off'):
         self.mode = mode if mode in _VALID_MODES else 'off'
         self.violations = []
+        self.checked = 0
+        self.skipped = []
 
     def record(self, violation):
         """Raise (enforce) or collect (observe) a violation; off does neither."""
@@ -94,7 +96,7 @@ def enforce_process_contracts(composite, process, path, clean_state, update, enf
     if contract is None:
         return
     try:
-        from bigraph_schema.contract_expr import EvalError, evaluate
+        from bigraph_schema.contract_expr import EvalError, evaluate, _flatten_values
     except ImportError as exc:  # pragma: no cover - exercised by the release gap
         raise ImportError(
             f'{ENV_VAR}={enforcer.mode} requires bigraph_schema.contract_expr.evaluate; '
@@ -108,9 +110,12 @@ def enforce_process_contracts(composite, process, path, clean_state, update, enf
             expr = cond.get('expr', '')
             try:
                 result = evaluate(expr, env, tol=cond.get('tol', 0.0))
-            except EvalError:
-                continue  # not checkable on this data -> skip (sound)
-            ok = all(result) if isinstance(result, (list, tuple)) else bool(result)
+            except EvalError as error:
+                enforcer.skipped.append({"edge": list(edge), "kind": kind, "expr": expr,
+                                         "time": global_time, "reason": str(error)})
+                continue  # visible unknown, not a pass
+            enforcer.checked += 1
+            ok = all(bool(v) for v in _flatten_values(result))
             if not ok:
                 enforcer.record(ContractViolation(edge, kind, expr, dict(env), global_time))
 

@@ -61,3 +61,18 @@ def test_mixed_interval_grids_leave_precision_unset():
               "interval": 0.1, "outputs": {"n": ["nb"]}},
     }}, core=core)
     assert sim.global_time_precision is None
+
+
+def test_repeated_run_horizons_snap_without_missing_events():
+    for mode in ("scan","heap"):
+        sim = _build(interval=0.2, scheduler=mode, global_time_precision=9)
+        for _ in range(50):
+            sim.run(0.2)
+        assert sim.state["n"] == 50.0
+        assert sim.state["global_time"] == 10.0
+
+
+def test_genuinely_off_grid_horizon_preserved():
+    sim = _build(interval=0.2, global_time_precision=1)
+    sim.run(0.15)
+    assert sim.state["global_time"] == 0.15

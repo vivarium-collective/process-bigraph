@@ -135,6 +135,10 @@ def _outer_rewrite(expr, store, port, root):
 
 
 def _extract(composite):
+    return _extract_edges(composite.edge_paths, composite.bridge or {})
+
+
+def _extract_edges(edge_paths, bridge, declared_contracts=None, absolute_only=False):
     """Pull from a live Composite the per-store producer/consumer obligations
     (store-var form), the per-store writer edges and their ensures, each edge's
     invariant conditions mapped to a store, which stores are read vs written, and the
@@ -151,7 +155,7 @@ def _extract(composite):
     def _slot(store):
         return stores.setdefault(store, {'producers': [], 'consumers': []})
 
-    for edge_path, node in composite.edge_paths.items():
+    for edge_path, node in edge_paths.items():
         if not isinstance(node, dict):
             continue
         edge_count += 1
@@ -167,7 +171,8 @@ def _extract(composite):
         for store in out_store.values():
             writers.setdefault(store, {}).setdefault(edge_path, [])
         instance = node.get('instance')
-        contract = resolve_contract(instance) if instance is not None else None
+        contract = (declared_contracts.get(edge_path) if declared_contracts is not None
+                    else resolve_contract(instance) if instance is not None else None)
         if contract is None:
             continue
         # cost is read via getattr so an older bigraph-schema without the field is fine
@@ -182,6 +187,17 @@ def _extract(composite):
             if found:
                 _slot(found[0])['consumers'].append(found[1])
         for cond in contract.conditions(kind='post'):    # ensures
+            if absolute_only:
+                try:
+                    refs = _names_in(_parse(cond.get('expr', '')))
+                except Exception:
+                    refs = ()
+                # A delta/update guarantee is not a post-state guarantee.
+                # The strict document audit leaves it for runtime enforcement.
+                if not refs or any(len(p) < 2 or p[0] != 'outputs' or
+                        contract.coupling.get('outputs', {}).get(p[1], {}).get('mode') != 'absolute'
+                        for p in refs):
+                    continue
             expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
             found = _restrict(expr, 'outputs', out_store) \
                 or _restrict_multistore(expr, 'outputs', out_store)
@@ -194,7 +210,7 @@ def _extract(composite):
             if found:
                 invariants.append(found)
 
-    bridge = composite.bridge or {}
+    bridge = bridge or {}
     bridge_in = {_resolve_wire((), wire): port
                  for port, wire in (bridge.get('inputs') or {}).items()}
     bridge_out = {_resolve_wire((), wire): port

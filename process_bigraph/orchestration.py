@@ -19,6 +19,7 @@ orchestration runs exactly as before.
 from __future__ import annotations
 
 import time as _time
+import math
 
 
 class OrchestrationStrategy:
@@ -54,6 +55,15 @@ class TemporalOrchestration(OrchestrationStrategy):
     def advance(self, interval, force_complete, run_start):
         composite = self.composite
         end_time = composite.state['global_time'] + interval
+        # The event front is rounded on a declared decimal time grid. A run
+        # horizon within floating-point roundoff of a grid point must use that
+        # same representation; otherwise repeated run(dt) can skip an event
+        # exactly at the boundary. Preserve genuinely off-grid horizons.
+        precision = getattr(composite, 'global_time_precision', None)
+        if precision is not None and math.isfinite(end_time):
+            rounded = round(end_time, int(precision))
+            if abs(end_time - rounded) <= 4 * math.ulp(max(abs(end_time), 1.0)):
+                end_time = rounded
 
         # Run any steps ready from init or previous triggers.
         composite.run_step_network()
