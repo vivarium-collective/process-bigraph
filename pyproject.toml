@@ -128,4 +128,8 @@ packages = [
     "process_bigraph.types",
     "process_bigraph.visualizations",
     "process_bigraph.workflow",
+    "process_bigraph.native",
 ]
+
+[tool.setuptools.package-data]
+"process_bigraph.native" = ["*.h", "*.cpp", "README.md"]

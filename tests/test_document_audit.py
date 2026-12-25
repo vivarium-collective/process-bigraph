@@ -104,3 +104,9 @@ def test_bad_dynamic_config_type_is_rejected(core):
         "config":{"p":123},"inputs":{"x":["x"]},"outputs":{}}}
     r=audit_document(core,d)
     assert not r.ok and "INVALID_CONFIG_VALUE" in str(r.findings)
+
+@pytest.mark.parametrize("value,ok", [([[1.,2.],[3.,4.]],True),([1.,2.,3.,4.],False),([[1.,float("nan")],[3.,4.]],False),([["x","y"],["x","y"]],False)])
+def test_overwrite_array_initial_value(core,value,ok):
+    # JSON array defaults are accepted with exact native shape and numeric dtype.
+    result=audit_document(core,{"grid":{"_type":"overwrite[array[2|2,float]]","_default":value}})
+    assert result.ok is ok,result.findings

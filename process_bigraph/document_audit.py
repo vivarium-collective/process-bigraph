@@ -180,14 +180,16 @@ def store_schema(core, state, path):
     schema = core.access(value)
     if "_default" in value:
         initial = value["_default"]
-        if isinstance(schema, Array):
+        # Overwrite carries update semantics; an array underneath has the
+        # same JSON initial-value validation as an additive array.
+        target = schema._value if isinstance(schema, Overwrite) else schema
+        if isinstance(target, Array):
             array = np.asarray(initial)
-            if array.shape != schema._shape or not np.can_cast(array.dtype, schema._data, casting="same_kind"):
+            if array.shape != target._shape or not np.can_cast(array.dtype, target._data, casting="same_kind"):
                 raise DocumentAuditError(f"INVALID_INITIAL_SHAPE_OR_DTYPE: {path}: {array.shape}/{array.dtype}")
             if array.dtype.kind in "iufc" and not np.isfinite(array).all():
                 raise DocumentAuditError(f"NONFINITE_INITIAL_STATE: {path}")
         elif isinstance(schema, (Float, Integer, Overwrite)):
-            target = schema._value if isinstance(schema, Overwrite) else schema
             if not core.check(target, initial):
                 raise DocumentAuditError(f"INVALID_INITIAL_VALUE: {path}")
     return schema

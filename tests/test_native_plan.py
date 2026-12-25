@@ -1,0 +1,56 @@
+from dataclasses import replace
+from pathlib import Path
+import csv,subprocess,shutil
+import pytest
+import process_bigraph.native as native
+from process_bigraph.native import NativePlan,Module,Wire,Observation,compile_host,execute
+
+MOCK=r'''
+#include "viva_module.h"
+#include <stdlib.h>
+#include <string.h>
+typedef struct {int64_t value; uint64_t tick; int producer;} S;
+static void *create(const char *cfg,char *e,size_t n){S*s=calloc(1,sizeof(S));s->producer=!!*cfg;return s;}
+static int advance(void*o,uint64_t begin,uint64_t end,char*e,size_t n){S*s=o;if(s->tick!=begin)return 1;s->tick=end;s->value=s->producer?(int64_t)end:s->value*2;return 0;}
+static int read(void*o,const char*p,viva_view*v,char*e,size_t n){S*s=o;memset(v,0,sizeof(*v));v->dtype=VIVA_I64;v->generation=s->tick;v->bytes=8;v->data=&s->value;return 0;}
+static int bind(void*o,const char*p,const viva_view*v,char*e,size_t n){S*s=o;if(v->dtype!=VIVA_I64||v->rank!=0||v->bytes!=8)return 1;s->value=*(const int64_t*)v->data;return 0;}
+static void close_(void*o){free(o);}
+static const viva_module_v1 api={1,sizeof(viva_module_v1),"mock",create,advance,read,bind,close_};
+const viva_module_v1*viva_get_module_v1(void){return &api;}
+'''
+@pytest.fixture
+def native_plan(tmp_path):
+    if not shutil.which("gcc") or not shutil.which("g++"):pytest.skip("native toolchain missing")
+    src=tmp_path/"mock.c";src.write_text(MOCK);lib=tmp_path/"mock.so"
+    subprocess.run(["gcc","-std=c11","-shared","-fPIC",str(src),"-I",str(Path(native.__file__).parent),"-o",str(lib)],check=True)
+    cfg=tmp_path/"init";cfg.touch()
+    t=("i64",())
+    a=Module("a","process",str(lib),str(cfg),{},{"x":t})
+    b=Module("b","step",str(lib),"",{"x":t},{"y":t})
+    return NativePlan("mock",3,4,(b,a),(Wire("a","x","b","x","current"),),(Observation("y","b","y"),))
+
+def test_native_abi_c_module(native_plan,tmp_path):
+    assert [m.id for m in native_plan.validated_order()]==["a","b"]
+    result=execute(compile_host(tmp_path/"host"),native_plan,tmp_path/"run")
+    rows=list(csv.DictReader(result.open()))
+    assert [int(x["y"]) for x in rows]==[6,12,18,24]
+
+def test_native_wire_rejects_shape(native_plan):
+    b,a=native_plan.modules
+    invalid=replace(native_plan,modules=(replace(b,inputs={"x":("f64",())}),a))
+    with pytest.raises(ValueError,match="wire mismatch"):invalid.to_text()
+
+def test_native_unbound_input_rejected(native_plan):
+    with pytest.raises(ValueError,match="unbound"):replace(native_plan,wires=()).to_text()
+
+def test_native_multiple_writer_rejected(native_plan):
+    with pytest.raises(ValueError,match="multiple writers"):replace(native_plan,wires=native_plan.wires*2).to_text()
+
+def test_native_bad_phase_rejected(native_plan):
+    with pytest.raises(ValueError,match="wrong wire epoch"):replace(native_plan,wires=(replace(native_plan.wires[0],epoch="previous"),)).to_text()
+
+def test_native_step_cycle_rejected(native_plan):
+    b,a=native_plan.modules
+    c=replace(b,id="c")
+    plan=replace(native_plan,modules=(a,b,c),wires=(Wire("b","y","c","x","current"),Wire("c","y","b","x","current")))
+    with pytest.raises(ValueError,match="cycle"):plan.to_text()
