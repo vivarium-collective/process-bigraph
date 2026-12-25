@@ -97,3 +97,34 @@ def test_python_abi_bridge(native_plan):
         k.advance(0,3)
         assert k.read("x",("i64",()))==3
     finally:k.close()
+
+def test_binary_bootstrap_and_safe_borrow(native_plan,tmp_path):
+    from process_bigraph.native import write_initial_file,Snapshot
+    import numpy as np,json
+    t=("i64",());lib=native_plan.modules[0].library
+    a=Module("a","process",lib,"",{"x":t},{"y":t})
+    b=Module("b","step",lib,"",{"x":t},{"y":t})
+    i=write_initial_file("b","y",t,np.int64(2),tmp_path/"inputs")
+    p=NativePlan("binary",1,3,(b,a),(Wire("b","y","a","x","previous"),Wire("a","y","b","x","current")),
+       (Observation("y","b","y"),),(i,),(Snapshot("y","b","y"),),transfer="borrow-safe")
+    host=compile_host(tmp_path/"host")
+    arows=execute(host,p,tmp_path/"borrow").read_bytes()
+    brows=execute(host,replace(p,transfer="freeze"),tmp_path/"freeze").read_bytes()
+    assert arows==brows
+    metrics=lambda name:json.loads((tmp_path/name/"plan-receipt.json").read_text())["transfer_metrics"]
+    assert metrics("borrow")["host_frozen_bytes"]==0 and metrics("borrow")["host_previous_borrowed_bytes"]==16
+    assert metrics("freeze")["host_frozen_bytes"]==16
+    Path(i.path).write_bytes(b"\0"*8)
+    with pytest.raises(ValueError,match="integrity"):p.to_text()
+
+def test_safe_borrow_does_not_break_mutating_process_feedback(native_plan,tmp_path):
+    from process_bigraph.native import Initial
+    import json
+    t=("i64",());lib=native_plan.modules[0].library
+    a=Module("a","process",lib,"",{"x":t},{"y":t})
+    b=Module("b","process",lib,"",{"x":t},{"y":t})
+    p=NativePlan("feedback",1,3,(a,b),(Wire("a","y","b","x","previous"),Wire("b","y","a","x","previous")),
+       (Observation("a","a","y"),Observation("b","b","y")),(Initial("a","y",(1,)),Initial("b","y",(3,))),transfer="borrow-safe")
+    host=compile_host(tmp_path/"host");r=execute(host,p,tmp_path/"safe")
+    assert [(int(x["a"]),int(x["b"])) for x in csv.DictReader(r.open())]==[(6,2),(4,12),(24,8)]
+    assert json.loads((tmp_path/"safe"/"plan-receipt.json").read_text())["transfer_metrics"]["host_frozen_bytes"]==32

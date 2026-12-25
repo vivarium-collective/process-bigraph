@@ -70,3 +70,22 @@ No Python callback occurs inside the C++ host. The Python ABI bridge preserves
 the same borrowed-buffer rules for use by Composite or reference tests.
 External/unwritten inputs, multiple writers, mixed clocks, dynamic topology,
 arbitrary reducers and native checkpoint/restart remain unsupported.
+
+## Binary initialization and copy policy
+
+A reusable compiler template binds required generation-zero ports to immutable,
+content-addressed little-endian i64/f64 assets. The Python launcher validates
+size, exact SHA-256 and finite float values; the host validates size, type,
+shape and float values. Like provider configurations, assets are trusted and
+must not be concurrently modified between validation and launch. The plan
+contains paths and digests rather than nested JSON numeric lists.
+
+`transfer freeze` preserves the old policy. `transfer borrow-safe` only
+copies previous outputs of producers that themselves receive a prior-phase
+bind; all such values are frozen before *any* bind. A distinct producer that
+receives no previous-phase bind can be borrowed until synchronous bind
+returns. This assumes isolated module instances (no cross-instance mutation);
+consumer copying remains legal and is not counted as eliminated. ABI v1 and
+its lifetime rules are unchanged. Receipts report host frozen bytes, previous
+borrowed bytes, and the volume of prior/current bound input; these are not
+GPU/DMA or end-to-end zero-copy claims.

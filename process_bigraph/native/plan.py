@@ -6,7 +6,8 @@ Native code and configs must come from trusted installed provider packages.
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from hashlib import sha256
-import json, re, subprocess, math
+import json, re, subprocess, math, sys
+import numpy as np
 from numbers import Real, Integral
 from collections import defaultdict
 
@@ -45,6 +46,56 @@ class Initial:
     values: tuple
 
 @dataclass(frozen=True)
+class InitialFile:
+    """Typed binary generation-zero asset; shape and dtype come from its output port.
+
+    Little-endian contiguous i64/f64 (rank 0 is one element). SHA-256 guards the
+    exact submitted bytes; native providers and asset directories are trusted.
+    """
+    source: str
+    port: str
+    path: str
+    sha256: str
+
+def file_digest(path):
+    with Path(path).open("rb") as f:
+        h=sha256()
+        for chunk in iter(lambda:f.read(1024*1024),b""):h.update(chunk)
+        return h.hexdigest()
+
+def write_initial_file(source, port, signature, array, directory):
+    """Write an exact-shape binary asset without array-to-list conversion."""
+    dtype,shape=_sig(signature);a=np.asarray(array)
+    dt=np.dtype("<i8" if dtype=="i64" else "<f8")
+    if a.shape!=shape or a.dtype.kind not in ("iu" if dtype=="i64" else "fiu"):
+        raise ValueError("initial file shape or dtype")
+    if dtype=="i64" and a.dtype.kind=="u" and np.any(a>np.iinfo(np.int64).max):
+        raise ValueError("initial i64 overflow")
+    a=np.ascontiguousarray(a,dtype=dt)
+    if dtype=="f64" and not np.isfinite(a).all():raise ValueError("nonfinite initial asset")
+    raw=a.tobytes(order="C");digest=sha256(raw).hexdigest()
+    directory=Path(directory).resolve();directory.mkdir(parents=True,exist_ok=True)
+    path=directory/(digest+".bin")
+    if path.exists():
+        if file_digest(path)!=digest:raise ValueError("initial asset integrity")
+    else:
+        # unique temp file, atomic publication: safe for concurrent run binders.
+        import tempfile,os
+        with tempfile.NamedTemporaryFile(dir=directory,delete=False) as f:
+            tmp=f.name;f.write(raw)
+        try:os.replace(tmp,path)
+        finally:Path(tmp).unlink(missing_ok=True)
+    return InitialFile(source,port,str(path),digest)
+
+def validate_initial_file(i,dtype,shape):
+    p=Path(i.path)
+    if sys.byteorder!="little":raise ValueError("native binary assets require little-endian host")
+    if not p.is_file() or p.stat().st_size!=8*math.prod(shape) or file_digest(p)!=i.sha256:
+        raise ValueError("initial asset integrity or size")
+    if dtype=="f64" and not np.isfinite(np.fromfile(p,dtype="<f8")).all():
+        raise ValueError("nonfinite initial asset")
+
+@dataclass(frozen=True)
 class Snapshot:
     """Read an output at the final barrier into a contiguous binary file."""
     label: str
@@ -67,7 +118,10 @@ class NativePlan:
     observations: tuple
     initials: tuple = ()
     snapshots: tuple = ()
-    def validated_order(self):
+    transfer: str = "freeze"
+    template_id: str | None = None
+    def validated_order(self, *, template=False):
+        if self.transfer not in ("freeze","borrow-safe"):raise ValueError("invalid transfer policy")
         if type(self.block_ticks) is not int or type(self.blocks) is not int or self.block_ticks<=0 or self.blocks<=0:raise ValueError("invalid clock")
         d={}
         for m in self.modules:
@@ -97,13 +151,15 @@ class NativePlan:
             key=(i.source,i.port)
             if key in supplied or key not in needed:raise ValueError("duplicate or unused initial snapshot")
             dtype,shape=_sig(d[i.source].outputs[i.port])
+            if isinstance(i,InitialFile):
+                validate_initial_file(i,dtype,shape);supplied.add(key);continue
             if len(i.values)!=math.prod(shape):raise ValueError("initial snapshot size")
             for v in i.values:
                 if dtype=="i64":
                     if isinstance(v,bool) or not isinstance(v,Integral) or not -(2**63)<=v<2**63:raise ValueError("invalid initial i64")
                 elif isinstance(v,bool) or not isinstance(v,Real) or not math.isfinite(v):raise ValueError("invalid initial f64")
             supplied.add(key)
-        if supplied!=needed:raise ValueError("missing generation-zero snapshot")
+        if supplied!=needed and not template:raise ValueError("missing generation-zero snapshot")
         ready=[]
         while steps:
             nexts=[m for m in steps if deps[m.id]<={x.id for x in ready}]
@@ -123,14 +179,16 @@ class NativePlan:
     def to_text(self):
         modules=self.validated_order();by_id={m.id:m for m in modules}
         quoted=lambda s:json.dumps(str(s),ensure_ascii=False)
-        lines=["format viva-native-plan/1",f"clock {self.block_ticks} {self.blocks}"]
+        lines=["format viva-native-plan/1",f"clock {self.block_ticks} {self.blocks}",f"transfer {self.transfer}"]
         for m in modules:lines.append(f"module {m.id} {m.role} {quoted(Path(m.library).resolve())} {quoted(Path(m.config).resolve() if m.config else '')}")
         for w in self.wires:
             dtype,shape=_sig(by_id[w.source].outputs[w.output])
             lines.append(" ".join(map(str,["wire",w.source,w.output,w.target,w.input,w.epoch,1 if dtype=="i64" else 2,len(shape),*shape])))
         for i in self.initials:
             dtype,shape=_sig(by_id[i.source].outputs[i.port])
-            lines.append(" ".join(map(str,["initial",i.source,i.port,1 if dtype=="i64" else 2,len(shape),*shape,*i.values])))
+            head=[i.source,i.port,1 if dtype=="i64" else 2,len(shape),*shape]
+            if isinstance(i,InitialFile):lines.append(" ".join(map(str,["initial_file",*head,quoted(Path(i.path).resolve())])))
+            else:lines.append(" ".join(map(str,["initial",*head,*i.values])))
         for o in self.observations:lines.append(f"observe {o.label} {o.source} {o.port}")
         for o in self.snapshots:
             dtype,shape=_sig(by_id[o.source].outputs[o.port])
@@ -139,9 +197,9 @@ class NativePlan:
     def receipt(self):
         data=asdict(self)
         # Provider initializers may reference more assets; caller must include their content digests in realization.
-        data["provider_files"]={m.id:{"library_sha256":sha256(Path(m.library).read_bytes()).hexdigest(),
-            "config_sha256":sha256(Path(m.config).read_bytes()).hexdigest() if m.config else None,
-            "assets":{a:sha256(Path(a).read_bytes()).hexdigest() for a in m.assets}} for m in self.modules}
+        data["provider_files"]={m.id:{"library_sha256":file_digest(m.library),
+            "config_sha256":file_digest(m.config) if m.config else None,
+            "assets":{a:file_digest(a) for a in m.assets}} for m in self.modules}
         data["plan_id"]="sha256:"+sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         return data
 
@@ -152,7 +210,10 @@ def compile_host(output):
 
 def execute(host, plan:NativePlan, output_dir):
     output_dir=Path(output_dir).resolve();output_dir.mkdir(parents=True,exist_ok=True)
-    path=output_dir/"execution.plan";path.write_text(plan.to_text())
+    path=output_dir/"execution.plan";text=plan.to_text()
+    # A failed rerun must not inherit output from a previous completed attempt.
+    for stale in [output_dir/"trajectory.csv",*(output_dir/f"snapshot-{s.label}.bin" for s in plan.snapshots)]:stale.unlink(missing_ok=True)
+    path.write_text(text)
     receipt=plan.receipt()
     receipt["host_sha256"]=sha256(Path(host).read_bytes()).hexdigest()
     receipt["execution_id"]="sha256:"+sha256((receipt["plan_id"]+receipt["host_sha256"]).encode()).hexdigest()
@@ -160,6 +221,7 @@ def execute(host, plan:NativePlan, output_dir):
     (output_dir/"plan-receipt.json").write_text(json.dumps(receipt,indent=2))
     result=subprocess.run([str(Path(host).resolve()),str(path),str(output_dir/"trajectory.csv")],capture_output=True,text=True)
     (output_dir/"native.log").write_text(result.stdout+result.stderr)
+    receipt["transfer_metrics"]={k:int(v) for k,v in re.findall(r"(host_frozen_bytes|host_previous_borrowed_bytes|previous_bind_bytes|current_bind_bytes)=(\d+)",result.stderr)}
     receipt["status"]="failed" if result.returncode else "completed"
     receipt["returncode"]=result.returncode
     trajectory=output_dir/"trajectory.csv"
@@ -168,4 +230,5 @@ def execute(host, plan:NativePlan, output_dir):
          "bytes":(output_dir/f"snapshot-{o.label}.bin").stat().st_size} for o in plan.snapshots if (output_dir/f"snapshot-{o.label}.bin").is_file()}
     (output_dir/"plan-receipt.json").write_text(json.dumps(receipt,indent=2))
     if result.returncode:raise RuntimeError(f"native execution failed: {result.stderr}")
+    if not trajectory.is_file() or len(receipt["snapshots"])!=len(plan.snapshots):raise RuntimeError("native execution missing output")
     return trajectory
