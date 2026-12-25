@@ -10,10 +10,14 @@ sound restriction logic and :func:`_collect_edge_obligations`), and runs the **s
 ``bigraph_schema.contract_discharge.audit_wiring`` engine the live audit runs.
 
 Because the extraction and discharge are shared with
-:func:`process_bigraph.contract_wiring.audit_composite`, the static findings coincide
-with the runtime audit on any composite whose contracts are declared at class level —
-so the static audit is a cheap, construction-free pre-check that agrees with the
-runtime one on admissible graphs.
+:func:`process_bigraph.contract_wiring.audit_composite` — and because omitted face ports
+are completed to their default stores the way construction completes them (see
+:func:`_wired_stores`) — the static findings coincide with the runtime audit on a
+composite whose contracts are declared at class level and whose wiring is explicit or
+default (same-named) wiring. So the static audit is a cheap, construction-free pre-check
+that agrees with the runtime one on admissible graphs. (Config-dependent contracts,
+declared only once an instance is configured, remain a static blind spot — reported as
+``missing_contracts`` and resolved only by the runtime audit.)
 
 **Honesty — it never invents an obligation, it lists what it cannot see:**
 
@@ -84,9 +88,12 @@ def _has_semantic_conditions(contract):
 
 
 def _face_wiring_gaps(contract, node, edge_path):
-    """Ports the contract's ``face`` declares that the document does not wire — a
-    stale/missing-wire gap. Reads the declared face (``{'inputs': {...}, 'outputs':
-    {...}}``) against the node's own ``inputs``/``outputs`` wiring maps."""
+    """Ports the contract's ``face`` declares that the document does not *explicitly*
+    wire. This is a surfaced coverage note, not a failure: such a port still binds to its
+    default store at construction (see :func:`_wired_stores`) and its obligation is
+    discharged there, so the gap flags reliance on default wiring, not broken wiring.
+    Reads the declared face (``{'inputs': {...}, 'outputs': {...}}``) against the node's
+    own ``inputs``/``outputs`` wiring maps."""
     face = getattr(contract, 'face', None) or {}
     gaps = []
     for role in ('inputs', 'outputs'):
@@ -96,6 +103,26 @@ def _face_wiring_gaps(contract, node, edge_path):
             if port not in wired:
                 gaps.append((edge_path, role, port))
     return gaps
+
+
+def _wired_stores(role, contract, node, edge_path):
+    """Resolve the store each face port of an edge is wired to, for one ``role``
+    (``inputs`` / ``outputs``).
+
+    Crucially, a port the document *omits* is default-wired to a same-named store at the
+    edge's parent — exactly the completion :class:`~process_bigraph.composite.Composite`
+    performs at construction (an omitted ``y`` becomes ``{'y': ['y']}``). Reading only
+    the explicit document wiring would make the static audit *miss* obligations the
+    runtime sees on default-wired ports and pass a composite the runtime rejects, so the
+    declared face ports are completed here. An explicit wire always overrides the default
+    (and an explicitly wired port outside the face is still included)."""
+    face = getattr(contract, 'face', None) or {}
+    declared = (face.get(role) or {}) if isinstance(face.get(role), dict) else {}
+    explicit = node.get(role) or {}
+    store = {port: _resolve_wire(edge_path, [port]) for port in declared}
+    for port, wire in explicit.items():
+        store[port] = _resolve_wire(edge_path, wire)
+    return store
 
 
 @dataclass(frozen=True)
@@ -190,14 +217,13 @@ def static_audit(document, core):
             continue
         annotated.append(edge_path)
         gaps.extend(_face_wiring_gaps(contract, node, edge_path))
-        in_store = {port: _resolve_wire(edge_path, wire)
-                    for port, wire in (node.get('inputs') or {}).items()}
-        out_store = {port: _resolve_wire(edge_path, wire)
-                     for port, wire in (node.get('outputs') or {}).items()}
-        # Register every written store as a writer (even a contract-less ensures), so a
-        # silent co-writer is visible to the discharge engine — mirrors _extract.
-        for store in out_store.values():
-            writers.setdefault(store, {}).setdefault(edge_path, [])
+        # Face ports are completed to their default stores (omitted -> same-named at the
+        # parent), matching construction, so static sees the same obligations as runtime.
+        in_store = _wired_stores('inputs', contract, node, edge_path)
+        out_store = _wired_stores('outputs', contract, node, edge_path)
+        # ``writers`` is a throwaway accumulator for _collect_edge_obligations; like the
+        # runtime audit_composite, audit_wiring below is driven by ``stores`` + bridge
+        # inputs only, so no separate writer registration is needed here.
         _collect_edge_obligations(contract, in_store, out_store, edge_path,
                                   stores, writers, invariants)
 

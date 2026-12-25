@@ -95,6 +95,30 @@ def test_static_flags_composition_error_like_runtime():
     assert bad and bad[0]['outcome'] == 'composition_error'
 
 
+def test_static_completes_default_wiring_like_runtime():
+    # The consumer OMITS its wiring entirely; construction default-wires cons.inputs.y
+    # to the same-named store 'y'. A static audit that read only explicit wiring would
+    # never see the consumer's obligation and would falsely pass. With default
+    # completion it must report the SAME composition_error the runtime does.
+    core, prod, cons = _prod_cons_core()
+    _annotate(prod, cons, 'outputs.y <= 10', 'inputs.y <= 5')   # 10 does not entail 5
+    doc = {"state": {
+        "x": 0.0, "y": 0.0, "z": 0.0,
+        "prod": {"_type": "process", "address": "local:Prod", "config": {},
+                 "inputs": {"x": ["x"]}, "outputs": {"y": ["y"]}},
+        # cons declares no inputs/outputs: both default-complete to same-named stores.
+        "cons": {"_type": "process", "address": "local:Cons", "config": {}},
+    }}
+
+    static = static_audit(doc, core)
+    runtime = audit_composite(Composite(doc, core=core))
+
+    assert static.ok is False and runtime.ok is False
+    assert _outcomes(static.wiring_report.findings) == _outcomes(runtime.findings)
+    assert any(s == ('y',) and o == 'composition_error'
+               for s, o in _outcomes(static.wiring_report.findings))
+
+
 def test_missing_semantic_contract_is_listed_not_guessed():
     core, prod, cons = _prod_cons_core()
     _annotate(prod, cons, 'outputs.y >= 0', 'inputs.y >= 0')
