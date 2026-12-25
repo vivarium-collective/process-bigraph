@@ -13,6 +13,11 @@
 #include <memory>
 #include <cstring>
 #include <limits>
+#include <cmath>
+#include <set>
+#include <filesystem>
+#include <cctype>
+#include <algorithm>
 struct Module{
  const viva_module_v1 *api=nullptr; void *lib=nullptr,*state=nullptr; char error[2048]={};std::string role;
  Module(const std::string& library,const std::string& cfg,const std::string& r):role(r){
@@ -36,13 +41,22 @@ struct Module{
 };
 struct Wire{std::string source,out,target,in,epoch;uint32_t dtype,rank;uint64_t shape[4]{};};
 struct Observation{std::string label,source,port;};
+struct Signature {uint32_t dtype=0,rank=0;uint64_t shape[4]{};};
+uint64_t nelem(const Signature&s){if(s.rank>4||(s.dtype!=VIVA_I64&&s.dtype!=VIVA_F64))throw std::runtime_error("invalid signature");uint64_t n=1;for(unsigned j=0;j<s.rank;++j){if(!s.shape[j]||n>UINT64_MAX/s.shape[j])throw std::runtime_error("bad shape");n*=s.shape[j];}if(n>SIZE_MAX/8)throw std::runtime_error("oversized view");return n;}
+struct Initial {Signature sig;std::vector<int64_t> ints;std::vector<double> floats;
+ viva_view view(uint64_t generation=0)const {viva_view v{};v.dtype=sig.dtype;v.rank=sig.rank;std::copy(sig.shape,sig.shape+4,v.shape);v.bytes=nelem(sig)*8;v.generation=generation;v.data=sig.dtype==VIVA_I64?(const void*)ints.data():(const void*)floats.data();return v;}};
+struct Snapshot {std::string label,source,port;Signature sig;};
+void signature(std::istream&in,Signature&s){in>>s.dtype>>s.rank;if(s.rank>4)throw std::runtime_error("bad rank");for(unsigned j=0;j<s.rank;++j)in>>s.shape[j];nelem(s);}
+void validate(const viva_view&v,uint64_t tick,uint32_t dtype,uint32_t rank,const uint64_t*shape){if(v.generation!=tick||v.dtype!=dtype||v.rank!=rank)throw std::runtime_error("wire epoch/type mismatch");for(unsigned j=0;j<rank;++j)if(v.shape[j]!=shape[j])throw std::runtime_error("wire shape mismatch");}
+bool token(const std::string&s){return !s.empty()&&std::all_of(s.begin(),s.end(),[](unsigned char c){return std::isalnum(c)||c=='-'||c=='_'||c=='.';});}
 int main(int argc,char**argv){
  try{
   if(argc!=3)throw std::runtime_error("usage: viva-native-host compiled.plan trajectory.csv");
   std::ofstream output(argv[2]);if(!output)throw std::runtime_error("cannot open trajectory output");
   std::ifstream plan(argv[1]);std::string tag,format;if(!(plan>>tag>>format)||tag!="format"||format!="viva-native-plan/1")throw std::runtime_error("plan format mismatch");
   uint64_t block=0,blocks=0;std::map<std::string,std::unique_ptr<Module>> mods;std::vector<std::string> proc,steps;
-  std::vector<Wire>wires;std::vector<Observation> obs;
+  std::vector<Wire>wires;std::vector<Observation> obs;std::vector<Snapshot> snapshots;
+  std::map<std::pair<std::string,std::string>,Initial> initials;
   while(plan>>tag){
    if(tag=="clock")plan>>block>>blocks;
    else if(tag=="module"){
@@ -52,26 +66,62 @@ int main(int argc,char**argv){
    }else if(tag=="wire"){
     Wire w;plan>>w.source>>w.out>>w.target>>w.in>>w.epoch>>w.dtype>>w.rank;
     if(w.rank>4)throw std::runtime_error("wire rank");for(uint32_t i=0;i<w.rank;++i)plan>>w.shape[i];wires.push_back(w);
+   }else if(tag=="initial"){
+    std::string source,port;plan>>source>>port;Initial i;signature(plan,i.sig);auto n=nelem(i.sig);
+    if(i.sig.dtype==VIVA_I64){i.ints.resize(n);for(auto&v:i.ints)plan>>v;}else{i.floats.resize(n);for(auto&v:i.floats){plan>>v;if(!std::isfinite(v))throw std::runtime_error("nonfinite initial");}}
+    if(!initials.emplace(std::make_pair(source,port),std::move(i)).second)throw std::runtime_error("duplicate initial snapshot");
    }else if(tag=="observe"){Observation o;plan>>o.label>>o.source>>o.port;obs.push_back(o);}
+   else if(tag=="snapshot"){Snapshot o;plan>>o.label>>o.source>>o.port;signature(plan,o.sig);if(!token(o.label))throw std::runtime_error("invalid snapshot label");snapshots.push_back(o);}
    else throw std::runtime_error("unknown plan record "+tag);
    if(!plan)throw std::runtime_error("malformed plan");
   }
   if(!block||!blocks||blocks>UINT64_MAX/block||proc.empty())throw std::runtime_error("invalid clock");
   auto get=[&](const std::string&id)->Module&{auto it=mods.find(id);if(it==mods.end())throw std::runtime_error("unknown module "+id);return *it->second;};
   // Producer view is borrowed only during synchronous bind. Consumers must copy or consume before return.
-  auto send=[&](const Wire&w,uint64_t t){auto v=get(w.source).read(w.out);if(v.generation!=t||v.dtype!=w.dtype||v.rank!=w.rank)throw std::runtime_error("wire epoch/type mismatch");for(uint32_t i=0;i<v.rank;++i)if(v.shape[i]!=w.shape[i])throw std::runtime_error("wire shape mismatch");get(w.target).bind(w.in,v);};
-  for(auto&w:wires){auto&target=get(w.target);get(w.source);if((target.role=="process"&&w.epoch!="previous")||(target.role=="step"&&w.epoch!="current"))throw std::runtime_error("bad wire epoch");}
+  auto send=[&](const Wire&w,uint64_t t){
+   // Generation zero is sourced from the explicit audited store defaults,
+   // not uninitialized module memory (in particular, not a Step output).
+   auto v=(t==0&&w.epoch=="previous")?initials.at({w.source,w.out}).view():get(w.source).read(w.out);
+   validate(v,t,w.dtype,w.rank,w.shape);get(w.target).bind(w.in,v);
+  };
+  std::vector<const Wire*> previous;std::map<std::string,std::vector<const Wire*>> current;
+  std::set<std::pair<std::string,std::string>> used,needed;
+  for(auto&w:wires){auto&target=get(w.target);get(w.source);
+   if(!used.emplace(w.target,w.in).second)throw std::runtime_error("duplicate input");
+   if((target.role=="process"&&w.epoch!="previous")||(target.role=="step"&&w.epoch!="current"))throw std::runtime_error("bad wire epoch");
+   if(w.epoch=="previous"){
+    auto key=std::make_pair(w.source,w.out);needed.insert(key);auto it=initials.find(key);if(it==initials.end())throw std::runtime_error("missing generation-zero snapshot");
+    validate(it->second.view(),0,w.dtype,w.rank,w.shape);previous.push_back(&w);
+   }else current[w.target].push_back(&w);
+  }
+  if(initials.size()!=needed.size())throw std::runtime_error("unused initial snapshot");
+  std::set<std::string> available(proc.begin(),proc.end());
+  for(auto&id:steps){for(auto*w:current[id])if(!available.count(w->source))throw std::runtime_error("invalid Step order");available.insert(id);}
+  std::set<std::string> snapshot_labels;
+  for(auto&o:snapshots){get(o.source);if(!snapshot_labels.insert(o.label).second)throw std::runtime_error("duplicate snapshot label");}
   output<<"ticks";for(auto&o:obs){get(o.source);output<<','<<o.label;}output<<'\n'<<std::setprecision(17);
+  // Freeze all previous outputs before ANY bind. A legal provider may
+  // mutate resident memory from bind, so reading and binding interleaved
+  // would make feedback depend on module order.
+  std::map<std::pair<std::string,std::string>,Initial> frozen;
+  for(auto&key:needed){Initial b;b.sig=initials.at(key).sig;auto n=nelem(b.sig);
+   if(b.sig.dtype==VIVA_I64)b.ints.resize(n);else b.floats.resize(n);frozen.emplace(key,std::move(b));}
   auto start=std::chrono::steady_clock::now();
   for(uint64_t i=0;i<blocks;++i){
    uint64_t t=i*block,end=t+block;
    // Read previous process barrier BEFORE advancing any process; bind must consume/copy.
-   for(auto&w:wires)if(w.epoch=="previous")send(w,t);
+   if(t!=0)for(auto&kv:frozen){auto&key=kv.first;auto&b=kv.second;auto v=get(key.first).read(key.second);
+    validate(v,t,b.sig.dtype,b.sig.rank,b.sig.shape);
+    void*dest=b.sig.dtype==VIVA_I64?(void*)b.ints.data():(void*)b.floats.data();std::memcpy(dest,v.data,v.bytes);}
+   for(auto*w:previous){auto key=std::make_pair(w->source,w->out);auto v=(t==0?initials.at(key):frozen.at(key)).view(t);get(w->target).bind(w->in,v);}
    for(auto&id:proc)get(id).advance(t,end);
    // Steps arrive in compiler-proven topological order; current inputs must report end generation.
-   for(auto&id:steps){for(auto&w:wires)if(w.target==id&&w.epoch=="current")send(w,end);get(id).advance(t,end);}
+   for(auto&id:steps){for(auto*w:current[id])send(*w,end);get(id).advance(t,end);}
    output<<end;for(auto&o:obs){auto v=get(o.source).read(o.port);if(v.generation!=end||v.rank!=0||v.bytes!=8)throw std::runtime_error("readout not scalar/current");output<<',';if(v.dtype==VIVA_I64)output<<*static_cast<const int64_t*>(v.data);else output<<*static_cast<const double*>(v.data);}output<<'\n';
   }
+  for(auto&o:snapshots){auto v=get(o.source).read(o.port);validate(v,blocks*block,o.sig.dtype,o.sig.rank,o.sig.shape);
+   auto path=std::filesystem::path(argv[2]).parent_path()/("snapshot-"+o.label+".bin");std::ofstream f(path,std::ios::binary);
+   if(!f.write(static_cast<const char*>(v.data),v.bytes))throw std::runtime_error("snapshot write failed");}
   std::cerr<<"execution_seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<'\n';return 0;
  }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}
 }

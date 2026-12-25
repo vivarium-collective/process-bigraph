@@ -6,7 +6,8 @@ Native code and configs must come from trusted installed provider packages.
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from hashlib import sha256
-import json, re, subprocess
+import json, re, subprocess, math
+from numbers import Real, Integral
 from collections import defaultdict
 
 _ID=re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -36,6 +37,20 @@ class Observation:
     source: str
     port: str
 
+@dataclass(frozen=True)
+class Initial:
+    """Authoritative, typed generation-zero snapshot for a previous wire."""
+    source: str
+    port: str
+    values: tuple
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Read an output at the final barrier into a contiguous binary file."""
+    label: str
+    source: str
+    port: str
+
 def _sig(t):
     # Only native i64/f64 contiguous host arrays; () is scalar.
     dtype,shape=t
@@ -50,6 +65,8 @@ class NativePlan:
     modules: tuple
     wires: tuple
     observations: tuple
+    initials: tuple = ()
+    snapshots: tuple = ()
     def validated_order(self):
         if type(self.block_ticks) is not int or type(self.blocks) is not int or self.block_ticks<=0 or self.blocks<=0:raise ValueError("invalid clock")
         d={}
@@ -74,6 +91,19 @@ class NativePlan:
             if w.epoch!=("previous" if b.role=="process" else "current"):raise ValueError("wrong wire epoch")
             if b.role=="step" and a.role=="step":deps[b.id].add(a.id)
         if written!={(m.id,p) for m in self.modules for p in m.inputs}:raise ValueError("unbound native input")
+        needed={(w.source,w.output) for w in self.wires if w.epoch=="previous"}
+        supplied=set()
+        for i in self.initials:
+            key=(i.source,i.port)
+            if key in supplied or key not in needed:raise ValueError("duplicate or unused initial snapshot")
+            dtype,shape=_sig(d[i.source].outputs[i.port])
+            if len(i.values)!=math.prod(shape):raise ValueError("initial snapshot size")
+            for v in i.values:
+                if dtype=="i64":
+                    if isinstance(v,bool) or not isinstance(v,Integral) or not -(2**63)<=v<2**63:raise ValueError("invalid initial i64")
+                elif isinstance(v,bool) or not isinstance(v,Real) or not math.isfinite(v):raise ValueError("invalid initial f64")
+            supplied.add(key)
+        if supplied!=needed:raise ValueError("missing generation-zero snapshot")
         ready=[]
         while steps:
             nexts=[m for m in steps if deps[m.id]<={x.id for x in ready}]
@@ -84,6 +114,11 @@ class NativePlan:
             token(o.label)
             if o.label in seen or o.label=="ticks" or o.port not in d[o.source].outputs or _sig(d[o.source].outputs[o.port])[1]:raise ValueError("invalid native scalar observation")
             seen.add(o.label)
+        labels=set()
+        for o in self.snapshots:
+            token(o.label)
+            if o.label in labels or o.port not in d[o.source].outputs:raise ValueError("invalid native snapshot")
+            labels.add(o.label)
         return processes+ready
     def to_text(self):
         modules=self.validated_order();by_id={m.id:m for m in modules}
@@ -93,7 +128,13 @@ class NativePlan:
         for w in self.wires:
             dtype,shape=_sig(by_id[w.source].outputs[w.output])
             lines.append(" ".join(map(str,["wire",w.source,w.output,w.target,w.input,w.epoch,1 if dtype=="i64" else 2,len(shape),*shape])))
+        for i in self.initials:
+            dtype,shape=_sig(by_id[i.source].outputs[i.port])
+            lines.append(" ".join(map(str,["initial",i.source,i.port,1 if dtype=="i64" else 2,len(shape),*shape,*i.values])))
         for o in self.observations:lines.append(f"observe {o.label} {o.source} {o.port}")
+        for o in self.snapshots:
+            dtype,shape=_sig(by_id[o.source].outputs[o.port])
+            lines.append(" ".join(map(str,["snapshot",o.label,o.source,o.port,1 if dtype=="i64" else 2,len(shape),*shape])))
         return "\n".join(lines)+"\n"
     def receipt(self):
         data=asdict(self)
@@ -123,6 +164,8 @@ def execute(host, plan:NativePlan, output_dir):
     receipt["returncode"]=result.returncode
     trajectory=output_dir/"trajectory.csv"
     receipt["trajectory_sha256"]=sha256(trajectory.read_bytes()).hexdigest() if trajectory.is_file() else None
+    receipt["snapshots"]={o.label:{"sha256":sha256((output_dir/f"snapshot-{o.label}.bin").read_bytes()).hexdigest(),
+         "bytes":(output_dir/f"snapshot-{o.label}.bin").stat().st_size} for o in plan.snapshots if (output_dir/f"snapshot-{o.label}.bin").is_file()}
     (output_dir/"plan-receipt.json").write_text(json.dumps(receipt,indent=2))
     if result.returncode:raise RuntimeError(f"native execution failed: {result.stderr}")
     return trajectory

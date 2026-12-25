@@ -54,3 +54,46 @@ def test_native_step_cycle_rejected(native_plan):
     c=replace(b,id="c")
     plan=replace(native_plan,modules=(a,b,c),wires=(Wire("b","y","c","x","current"),Wire("c","y","b","x","current")))
     with pytest.raises(ValueError,match="cycle"):plan.to_text()
+
+
+def test_bidirectional_process_snapshot(native_plan,tmp_path):
+    from process_bigraph.native import Initial,Snapshot
+    t=("i64",())
+    lib=native_plan.modules[0].library
+    a=Module("a","process",lib,"",{"x":t},{"y":t})
+    b=Module("b","process",lib,"",{"x":t},{"y":t})
+    plan=NativePlan("feedback",1,3,(a,b),
+        (Wire("a","y","b","x","previous"),Wire("b","y","a","x","previous")),
+        (Observation("a","a","y"),Observation("b","b","y")),
+        (Initial("a","y",(1,)),Initial("b","y",(3,))),(Snapshot("a","a","y"),))
+    host=compile_host(tmp_path/"host")
+    rows=list(csv.DictReader(execute(host,plan,tmp_path/"one").open()))
+    reverse=list(csv.DictReader(execute(host,replace(plan,modules=(b,a)),tmp_path/"two").open()))
+    assert rows==reverse
+    assert [(int(r["a"]),int(r["b"])) for r in rows]==[(6,2),(4,12),(24,8)]
+    import struct
+    assert struct.unpack("=q",(tmp_path/"one"/"snapshot-a.bin").read_bytes())==(24,)
+    with pytest.raises(ValueError,match="missing generation-zero"):
+        replace(plan,initials=()).to_text()
+    with pytest.raises(ValueError,match="invalid initial i64"):
+        replace(plan,initials=(Initial("a","y",(1.5,)),plan.initials[1])).to_text()
+
+def test_previous_step_bootstrap(native_plan,tmp_path):
+    """A Step output can be the process's previous input, even at t=0."""
+    from process_bigraph.native import Initial
+    t=("i64",());lib=native_plan.modules[0].library
+    a=Module("a","process",lib,"",{"x":t},{"y":t})
+    b=Module("b","step",lib,"",{"x":t},{"y":t})
+    p=NativePlan("cycle",1,3,(b,a),(Wire("b","y","a","x","previous"),Wire("a","y","b","x","current")),
+      (Observation("y","b","y"),),(Initial("b","y",(2,)),))
+    rows=list(csv.DictReader(execute(compile_host(tmp_path/"host"),p,tmp_path/"run").open()))
+    assert [int(r["y"]) for r in rows]==[8,32,128]
+
+def test_python_abi_bridge(native_plan):
+    from process_bigraph.native.bridge import Kernel
+    a=native_plan.modules[1]
+    k=Kernel(a.library,a.config)
+    try:
+        k.advance(0,3)
+        assert k.read("x",("i64",()))==3
+    finally:k.close()

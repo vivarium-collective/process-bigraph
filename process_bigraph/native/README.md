@@ -57,3 +57,16 @@ This is not a security sandbox.
 
 No need to port all simulators: implement a thin adapter for each, preserving
 existing Process/Step providers as fallbacks under the same composition contract.
+
+## Feedback extension (preview)
+
+Previous-barrier process input wires require explicit, typed generation-zero
+store snapshots. All prior outputs are copied into a frozen barrier snapshot
+before any bind (including binds that mutate producer-visible memory).
+Processes advance after every prior input is bound; current Step edges follow
+the verified acyclic order. Optional final binary snapshots have declared
+shape and dtype; the execution receipt records their hashes and byte lengths.
+No Python callback occurs inside the C++ host. The Python ABI bridge preserves
+the same borrowed-buffer rules for use by Composite or reference tests.
+External/unwritten inputs, multiple writers, mixed clocks, dynamic topology,
+arbitrary reducers and native checkpoint/restart remain unsupported.
