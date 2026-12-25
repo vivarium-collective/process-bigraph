@@ -134,6 +134,39 @@ def _outer_rewrite(expr, store, port, root):
                   f'{root}.{port}', expr)
 
 
+def _collect_edge_obligations(contract, in_store, out_store, edge_path,
+                              stores, writers, invariants):
+    """Restrict an edge's contract conditions to the stores its ports wire to and
+    record them on the shared accumulators (``stores`` producers/consumers, per-store
+    ``writers`` ensures, ``invariants``). Sound: a condition enters a store only when
+    it references exactly one wired port (:func:`_restrict`) or is a multi-store
+    conservation law (:func:`_restrict_multistore`); anything referencing config/state,
+    an unwired port or several roots is skipped, never forced. Shared by the
+    live-composite extractor (:func:`_extract`) and the static document audit
+    (:mod:`process_bigraph.contract_static`) so both reason with identical logic."""
+    def _slot(store):
+        return stores.setdefault(store, {'producers': [], 'consumers': []})
+    by_root = {'inputs': in_store, 'outputs': out_store}
+    for cond in contract.conditions(kind='pre'):      # requires
+        expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+        found = _restrict(expr, 'inputs', in_store) \
+            or _restrict_multistore(expr, 'inputs', in_store)
+        if found:
+            _slot(found[0])['consumers'].append(found[1])
+    for cond in contract.conditions(kind='post'):     # ensures
+        expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+        found = _restrict(expr, 'outputs', out_store) \
+            or _restrict_multistore(expr, 'outputs', out_store)
+        if found:
+            _slot(found[0])['producers'].append(found[1])
+            writers.setdefault(found[0], {}).setdefault(edge_path, []).append(found[1])
+    for cond in contract.conditions(kind='invariant'):
+        expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
+        found = _restrict_any(expr, ('inputs', 'outputs'), by_root)
+        if found:
+            invariants.append(found)
+
+
 def _extract(composite):
     """Pull from a live Composite the per-store producer/consumer obligations
     (store-var form), the per-store writer edges and their ensures, each edge's
@@ -147,9 +180,6 @@ def _extract(composite):
     written_stores: set = set()
     costs: dict = {}            # edge_path -> cost dict (declared performance profile)
     edge_count: int = 0         # total real edges (for cost completeness, not just declarers)
-
-    def _slot(store):
-        return stores.setdefault(store, {'producers': [], 'consumers': []})
 
     for edge_path, node in composite.edge_paths.items():
         if not isinstance(node, dict):
@@ -174,25 +204,8 @@ def _extract(composite):
         edge_cost = getattr(contract, 'cost', None)
         if isinstance(edge_cost, dict) and edge_cost:
             costs[edge_path] = dict(edge_cost)
-        by_root = {'inputs': in_store, 'outputs': out_store}
-        for cond in contract.conditions(kind='pre'):     # requires
-            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
-            found = _restrict(expr, 'inputs', in_store) \
-                or _restrict_multistore(expr, 'inputs', in_store)
-            if found:
-                _slot(found[0])['consumers'].append(found[1])
-        for cond in contract.conditions(kind='post'):    # ensures
-            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
-            found = _restrict(expr, 'outputs', out_store) \
-                or _restrict_multistore(expr, 'outputs', out_store)
-            if found:
-                _slot(found[0])['producers'].append(found[1])
-                writers.setdefault(found[0], {}).setdefault(edge_path, []).append(found[1])
-        for cond in contract.conditions(kind='invariant'):
-            expr = _subst_tol(cond.get('expr', ''), cond.get('tol', 0.0))
-            found = _restrict_any(expr, ('inputs', 'outputs'), by_root)
-            if found:
-                invariants.append(found)
+        _collect_edge_obligations(contract, in_store, out_store, edge_path,
+                                  stores, writers, invariants)
 
     bridge = composite.bridge or {}
     bridge_in = {_resolve_wire((), wire): port
