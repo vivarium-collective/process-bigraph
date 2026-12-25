@@ -191,7 +191,7 @@ wheels = [
 
 [[package]]
 name = "bigraph-schema"
-version = "1.10.0"
+version = "1.11.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
@@ -200,9 +200,9 @@ dependencies = [
     { name = "pint" },
     { name = "plum-dispatch" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c6/bc/fdd8ac7a1e46bb5ca9fa0f8a24b92a22c4992457c41b8aea97a094ba0858/bigraph_schema-1.10.0.tar.gz", hash = "sha256:9c41af774b8fc903e8bce5485e049577ceefd127095a26bff476e56705607c8b", size = 206185, upload-time = "2026-12-21T20:01:47.993Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/fc/b638987aa3ba651ba62a7e018bb53dfec660a94cf32e680a18b6a3085387/bigraph_schema-1.11.1.tar.gz", hash = "sha256:148bab3f68e892165ecb8ce5a041abb54fec16c5dd57a5234b5d7fd24d6947da", size = 214867, upload-time = "2026-12-23T21:39:42.674Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0e/57/7df0a728ab9e7cef305c813a164abbd25cb24a6b214f37ef31521cac9c27/bigraph_schema-1.10.0-py3-none-any.whl", hash = "sha256:18cf832ab305d2668e66b5f5f25b37ac0b3a0b5eb142b6a6f73b84dbf4ecb0d0", size = 196927, upload-time = "2026-12-21T20:01:46.464Z" },
+    { url = "https://files.pythonhosted.org/packages/60/65/0d2e21a57c3cab5cfb69b3761cffdae1e1173c4468bf30c5c8b30cee28f7/bigraph_schema-1.11.1-py3-none-any.whl", hash = "sha256:3929b8f4a1aaadd3604d27e9e638e91d126227760a7a7afa6b874d0efb621569", size = 203168, upload-time = "2026-12-23T21:39:41.355Z" },
 ]
 
 [[package]]
@@ -2069,7 +2069,7 @@ wheels = [
 
 [[package]]
 name = "process-bigraph"
-version = "1.12.0"
+version = "1.13.2"
 source = { editable = "." }
 dependencies = [
     { name = "bigraph-schema" },
@@ -2117,7 +2117,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "bigraph-schema", specifier = ">=1.10.0" },
+    { name = "bigraph-schema", specifier = ">=1.11.1" },
     { name = "boto3", marker = "extra == 'ec2-ssm'", specifier = ">=1.28" },
     { name = "fastapi", marker = "extra == 'server-rest'", specifier = ">=0.116.1" },
     { name = "fastapi-utils", marker = "extra == 'server-rest'", specifier = ">=0.8.0" },
