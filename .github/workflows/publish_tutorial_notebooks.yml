@@ -5,6 +5,7 @@ on:
     branches: [ main ]
     paths:
       - "notebooks/tutorial_*.ipynb"
+      - "notebooks/process-bigraphs.ipynb"
       - ".github/workflows/publish_tutorial_notebooks.yml"
 
 permissions:
@@ -29,13 +30,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install nbconvert jupyter
 
-      - name: Convert tutorial notebooks to HTML
+      - name: Convert notebooks to HTML
         run: |
           mkdir -p site/notebooks
           for nb in notebooks/tutorial_*.ipynb; do
             echo "Converting $nb"
             jupyter nbconvert --to html --output-dir site/notebooks "$nb"
           done
+          # process-bigraphs.ipynb publishes to the same gh-pages path it always
+          # has (notebooks/process-bigraphs.html); it is not a tutorial, so it is
+          # not listed in the tutorial index.
+          if [ -f notebooks/process-bigraphs.ipynb ]; then
+            echo "Converting notebooks/process-bigraphs.ipynb"
+            jupyter nbconvert --to html --output-dir site/notebooks notebooks/process-bigraphs.ipynb
+          fi
 
       - name: Generate tutorial index
         run: |
