@@ -30,14 +30,6 @@ class GillespieInterval(Step):
                 'A mRNA': 'default 1',
                 'B mRNA': 'default 1'}}
 
-                    # {
-                    # '_type': 'map',
-                    # '_value': 'float(default:1.0)'},
-
-                    # 'G': {
-                    #     '_type': 'float',
-                    #     '_default': '1.0'}},
-
 
     def outputs(self):
         return {
@@ -69,8 +61,6 @@ class GillespieInterval(Step):
 
         output = {
             'interval': interval}
-
-        # print(f'produced interval: {output}')
 
         return output
 
@@ -147,7 +137,5 @@ class GillespieEvent(Process):
         update = {
             'mRNA': {
                 'A mRNA': d_c}}
-
-        # print(f'received interval: {interval}')
 
         return update

@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from process_bigraph import events as _events
+from process_bigraph._cli_common import _write_json
 from process_bigraph.workflow import recipe as _recipe
 
 
@@ -54,12 +55,6 @@ def _deep_merge(base: Any, overlay: Any) -> Any:
             base[key] = _deep_merge(base.get(key), value)
         return base
     return copy.deepcopy(overlay)
-
-
-def _write_json(path: str, value: Any) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'w') as fh:
-        json.dump(value, fh, indent=2, default=repr)
 
 
 def run_composite(document_path: Optional[str] = None, *, steps: float,

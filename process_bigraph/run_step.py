@@ -59,6 +59,8 @@ import time as _time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
+from process_bigraph._cli_common import _write_json
+
 
 def _resolve_class(fq_name: str) -> type:
     """Import ``module.sub.Class`` and return the class object."""
@@ -114,12 +116,6 @@ def _parse_out_args(pairs: Iterable[str]) -> Dict[str, str]:
         port, path = pair.split('=', 1)
         out[port] = path
     return out
-
-
-def _write_json(path: str, value: Any) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'w') as fh:
-        json.dump(value, fh, indent=2, default=repr)
 
 
 def run_step(
