@@ -54,11 +54,12 @@ int main(int argc,char**argv){
   if(argc!=3)throw std::runtime_error("usage: viva-native-host compiled.plan trajectory.csv");
   std::ofstream output(argv[2]);if(!output)throw std::runtime_error("cannot open trajectory output");
   std::ifstream plan(argv[1]);std::string tag,format;if(!(plan>>tag>>format)||tag!="format"||format!="viva-native-plan/1")throw std::runtime_error("plan format mismatch");
-  uint64_t block=0,blocks=0;std::map<std::string,std::unique_ptr<Module>> mods;std::vector<std::string> proc,steps;
+  uint64_t block=0,blocks=0;std::string transfer="freeze";uint64_t frozen_bytes=0,borrowed_bytes=0,previous_bytes=0,current_bytes=0;std::map<std::string,std::unique_ptr<Module>> mods;std::vector<std::string> proc,steps;
   std::vector<Wire>wires;std::vector<Observation> obs;std::vector<Snapshot> snapshots;
   std::map<std::pair<std::string,std::string>,Initial> initials;
   while(plan>>tag){
    if(tag=="clock")plan>>block>>blocks;
+   else if(tag=="transfer"){plan>>transfer;if(transfer!="freeze"&&transfer!="borrow-safe")throw std::runtime_error("bad transfer policy");}
    else if(tag=="module"){
     std::string id,role,lib,cfg;plan>>id>>role>>std::quoted(lib)>>std::quoted(cfg);
     if(mods.count(id)||(role!="process"&&role!="step"))throw std::runtime_error("bad module");
@@ -66,9 +67,18 @@ int main(int argc,char**argv){
    }else if(tag=="wire"){
     Wire w;plan>>w.source>>w.out>>w.target>>w.in>>w.epoch>>w.dtype>>w.rank;
     if(w.rank>4)throw std::runtime_error("wire rank");for(uint32_t i=0;i<w.rank;++i)plan>>w.shape[i];wires.push_back(w);
-   }else if(tag=="initial"){
+   }else if(tag=="initial"||tag=="initial_file"){
     std::string source,port;plan>>source>>port;Initial i;signature(plan,i.sig);auto n=nelem(i.sig);
-    if(i.sig.dtype==VIVA_I64){i.ints.resize(n);for(auto&v:i.ints)plan>>v;}else{i.floats.resize(n);for(auto&v:i.floats){plan>>v;if(!std::isfinite(v))throw std::runtime_error("nonfinite initial");}}
+    if(i.sig.dtype==VIVA_I64)i.ints.resize(n);else i.floats.resize(n);
+    if(tag=="initial_file"){
+     std::string path;plan>>std::quoted(path);
+     uint16_t endian=1;if(*reinterpret_cast<unsigned char*>(&endian)!=1)throw std::runtime_error("binary initial requires little endian");
+     std::ifstream f(path,std::ios::binary|std::ios::ate);
+     if(!f||f.tellg()!=std::streamoff(n*8))throw std::runtime_error("initial file size");
+     f.seekg(0);char*dest=i.sig.dtype==VIVA_I64?reinterpret_cast<char*>(i.ints.data()):reinterpret_cast<char*>(i.floats.data());
+     if(!f.read(dest,n*8))throw std::runtime_error("initial file read");
+    }else if(i.sig.dtype==VIVA_I64){for(auto&v:i.ints)plan>>v;}else{for(auto&v:i.floats)plan>>v;}
+    for(auto v:i.floats)if(!std::isfinite(v))throw std::runtime_error("nonfinite initial");
     if(!initials.emplace(std::make_pair(source,port),std::move(i)).second)throw std::runtime_error("duplicate initial snapshot");
    }else if(tag=="observe"){Observation o;plan>>o.label>>o.source>>o.port;obs.push_back(o);}
    else if(tag=="snapshot"){Snapshot o;plan>>o.label>>o.source>>o.port;signature(plan,o.sig);if(!token(o.label))throw std::runtime_error("invalid snapshot label");snapshots.push_back(o);}
@@ -82,7 +92,7 @@ int main(int argc,char**argv){
    // Generation zero is sourced from the explicit audited store defaults,
    // not uninitialized module memory (in particular, not a Step output).
    auto v=(t==0&&w.epoch=="previous")?initials.at({w.source,w.out}).view():get(w.source).read(w.out);
-   validate(v,t,w.dtype,w.rank,w.shape);get(w.target).bind(w.in,v);
+   validate(v,t,w.dtype,w.rank,w.shape);current_bytes+=v.bytes;get(w.target).bind(w.in,v);
   };
   std::vector<const Wire*> previous;std::map<std::string,std::vector<const Wire*>> current;
   std::set<std::pair<std::string,std::string>> used,needed;
@@ -104,7 +114,12 @@ int main(int argc,char**argv){
   // mutate resident memory from bind, so reading and binding interleaved
   // would make feedback depend on module order.
   std::map<std::pair<std::string,std::string>,Initial> frozen;
-  for(auto&key:needed){Initial b;b.sig=initials.at(key).sig;auto n=nelem(b.sig);
+  // Source that receives no previous-phase bind cannot be mutated in this
+  // phase. Borrow it directly until synchronous bind returns. Sources which
+  // may themselves be bound (including self feedback) still freeze first.
+  std::set<std::string> bind_targets;
+  for(auto*w:previous)bind_targets.insert(w->target);
+  for(auto&key:needed){if(transfer=="borrow-safe"&&!bind_targets.count(key.first))continue;Initial b;b.sig=initials.at(key).sig;auto n=nelem(b.sig);
    if(b.sig.dtype==VIVA_I64)b.ints.resize(n);else b.floats.resize(n);frozen.emplace(key,std::move(b));}
   auto start=std::chrono::steady_clock::now();
   for(uint64_t i=0;i<blocks;++i){
@@ -112,8 +127,12 @@ int main(int argc,char**argv){
    // Read previous process barrier BEFORE advancing any process; bind must consume/copy.
    if(t!=0)for(auto&kv:frozen){auto&key=kv.first;auto&b=kv.second;auto v=get(key.first).read(key.second);
     validate(v,t,b.sig.dtype,b.sig.rank,b.sig.shape);
-    void*dest=b.sig.dtype==VIVA_I64?(void*)b.ints.data():(void*)b.floats.data();std::memcpy(dest,v.data,v.bytes);}
-   for(auto*w:previous){auto key=std::make_pair(w->source,w->out);auto v=(t==0?initials.at(key):frozen.at(key)).view(t);get(w->target).bind(w->in,v);}
+    void*dest=b.sig.dtype==VIVA_I64?(void*)b.ints.data():(void*)b.floats.data();std::memcpy(dest,v.data,v.bytes);frozen_bytes+=v.bytes;}
+   for(auto*w:previous){auto key=std::make_pair(w->source,w->out);viva_view v{};
+    if(t==0)v=initials.at(key).view();
+    else if(frozen.count(key))v=frozen.at(key).view(t);
+    else {v=get(w->source).read(w->out);borrowed_bytes+=v.bytes;}
+    validate(v,t,w->dtype,w->rank,w->shape);previous_bytes+=v.bytes;get(w->target).bind(w->in,v);}
    for(auto&id:proc)get(id).advance(t,end);
    // Steps arrive in compiler-proven topological order; current inputs must report end generation.
    for(auto&id:steps){for(auto*w:current[id])send(*w,end);get(id).advance(t,end);}
@@ -122,6 +141,7 @@ int main(int argc,char**argv){
   for(auto&o:snapshots){auto v=get(o.source).read(o.port);validate(v,blocks*block,o.sig.dtype,o.sig.rank,o.sig.shape);
    auto path=std::filesystem::path(argv[2]).parent_path()/("snapshot-"+o.label+".bin");std::ofstream f(path,std::ios::binary);
    if(!f.write(static_cast<const char*>(v.data),v.bytes))throw std::runtime_error("snapshot write failed");}
-  std::cerr<<"execution_seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<'\n';return 0;
+  std::cerr<<"execution_seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<'\n';
+  std::cerr<<"host_frozen_bytes="<<frozen_bytes<<" host_previous_borrowed_bytes="<<borrowed_bytes<<" previous_bind_bytes="<<previous_bytes<<" current_bind_bytes="<<current_bytes<<'\n';return 0;
  }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}
 }
