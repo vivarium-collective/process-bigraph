@@ -4,6 +4,7 @@ No Python callbacks after launch. The ABI is preview v1, Linux host-memory only.
 Native code and configs must come from trusted installed provider packages.
 """
 from dataclasses import dataclass, asdict
+from copy import deepcopy
 from pathlib import Path
 from hashlib import sha256
 import json, re, subprocess, math, sys
@@ -200,7 +201,21 @@ class NativePlan:
         data["provider_files"]={m.id:{"library_sha256":file_digest(m.library),
             "config_sha256":file_digest(m.config) if m.config else None,
             "assets":{a:file_digest(a) for a in m.assets}} for m in self.modules}
-        data["plan_id"]="sha256:"+sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        # Content-address over content digests and logical ids, NOT absolute
+        # filesystem paths: identical semantics installed under a different prefix
+        # must yield the same plan_id (ADR-A3 reproducibility). Module library/config/
+        # asset content lives in provider_files; InitialFile content in its sha256 --
+        # so the transient paths are dropped from the hashed copy only. The returned
+        # receipt still records the real paths for provenance.
+        canonical=deepcopy(data)
+        for m in canonical["modules"]:
+            m["library"]=m["config"]=None; m["assets"]=[]
+        for i in canonical.get("initials",[]):
+            if "path" in i: i["path"]=None          # InitialFile: keep sha256, drop path
+        canonical["provider_files"]={mid:{"library_sha256":pf["library_sha256"],
+            "config_sha256":pf["config_sha256"],"assets":sorted(pf["assets"].values())}
+            for mid,pf in data["provider_files"].items()}  # asset keys are paths -> digests only
+        data["plan_id"]="sha256:"+sha256(json.dumps(canonical,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         return data
 
 def compile_host(output):

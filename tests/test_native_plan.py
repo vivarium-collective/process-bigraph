@@ -128,3 +128,16 @@ def test_safe_borrow_does_not_break_mutating_process_feedback(native_plan,tmp_pa
     host=compile_host(tmp_path/"host");r=execute(host,p,tmp_path/"safe")
     assert [(int(x["a"]),int(x["b"])) for x in csv.DictReader(r.open())]==[(6,2),(4,12),(24,8)]
     assert json.loads((tmp_path/"safe"/"plan-receipt.json").read_text())["transfer_metrics"]["host_frozen_bytes"]==32
+
+
+def test_plan_id_is_path_independent(native_plan,tmp_path):
+    """plan_id content-addresses over content digests, not install paths: the same
+    plan with its provider relocated (identical bytes) keeps the same plan_id."""
+    import shutil
+    before=native_plan.receipt()["plan_id"]
+    b,a=native_plan.modules
+    lib2=tmp_path/"relocated"/"mock.so";lib2.parent.mkdir()
+    shutil.copy(b.library,lib2)                       # identical bytes, different path
+    moved=replace(native_plan,modules=(replace(b,library=str(lib2)),replace(a,library=str(lib2))))
+    assert moved.modules[0].library!=native_plan.modules[0].library   # paths differ
+    assert moved.receipt()["plan_id"]==before                         # yet same content address
