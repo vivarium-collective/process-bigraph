@@ -251,8 +251,9 @@ More tutorials are added continuously and appear automatically in the index.
   [docs/emitters.md](docs/emitters.md)
 
 - **Debugging a composite** — *catch malformed process updates (undeclared
-  ports, NaN/inf, type mismatches) with `check_updates`, check contracts, and
-  find slow processes with `timing_summary()`.*
+  ports, NaN/inf, type mismatches) with `check_updates`, wiring that changes what
+  an update means with `check_wires`, check contracts, and find slow processes
+  with `timing_summary()`.*
   [docs/debugging.md](docs/debugging.md)
 
 - **Tick lifecycle** — *how a step network is ordered and advanced, and how a

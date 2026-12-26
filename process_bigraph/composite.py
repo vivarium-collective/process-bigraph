@@ -50,6 +50,8 @@ from process_bigraph.events import _summarize_value  # noqa: F401  (re-export)
 from process_bigraph.update_check import (
     check_update, handle_update_violations,
     validate_mode as validate_update_check_mode)
+from process_bigraph.wire_check import (
+    check_wires, validate_mode as validate_wire_check_mode)
 
 from dataclasses import dataclass, field
 from typing import (
@@ -1385,6 +1387,11 @@ class Composite(Process):
         # | record | raise. Flags writes to undeclared ports, NaN/inf values
         # and values that do not fit the port schema. See update_check.py.
         'check_updates': 'string{off}',
+        # Check of the wiring itself, run once by ``initialize``: off (default,
+        # zero-cost) | record | raise. Flags an output port whose updates the
+        # store would replace or ignore although the port declares them as
+        # additive. See wire_check.py.
+        'check_wires': 'string{off}',
         # Time-scheduled processes: when True, the per-tick `run` loop
         # fans out invocations across a thread pool. Right tool when
         # processes' update() releases the GIL (network I/O, numpy /
@@ -1661,6 +1668,12 @@ class Composite(Process):
         self._update_check_ports = {}
         self.update_violations = []
         self.update_violations_dropped = 0
+        # Wiring check (#210 Q7), resolved the same way; it runs below, once
+        # the wiring is final.
+        wire_check_mode = self.config.get('check_wires')
+        if wire_check_mode in (None, '', 'off'):
+            wire_check_mode = getattr(self.core, 'check_wires', 'off')
+        wire_check_mode = validate_wire_check_mode(wire_check_mode)
         self._parallel_processes = bool(self.config.get('parallel_processes', False))
         self._parallel_workers = self.config.get('parallel_workers')
         self._step_executor = None  # lazy: created on first run_steps need
@@ -1715,6 +1728,10 @@ class Composite(Process):
         # Precompile view/project operations for fast runtime access.
         self._compiled_links = {}
         self._build_view_project_cache()
+
+        # The process instances and the resolved store types both exist by now,
+        # and no step has run yet.
+        self.wire_shifts = check_wires(self, wire_check_mode)
 
         # Build the dependency network between steps and determine which steps should run first.
         self.build_step_network()
