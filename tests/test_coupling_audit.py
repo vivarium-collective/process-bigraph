@@ -66,10 +66,13 @@ def test_audit_composite_overwrite_output_is_not_a_shift():
     assert _coupling_findings(audit_composite(_build('overwrite[float]', 'overwrite[float]'))) == []
 
 
-def test_audit_ignores_units_in_phase1():
-    # output and store differ only in (convertible) units, same update_mode:
-    # no coupling obligation — units are a Phase-3 concern, not compared here
-    assert _coupling_findings(audit_composite(_build('float[mg]', 'float[g]'))) == []
+def test_audit_flags_one_sided_units_in_phase3():
+    # Phase 3: the output declares units but the store resolves unitless (the
+    # 0.0 init dominates resolution), so the value passes through unconverted —
+    # a one-sided units shift the dimension axis now flags. (Phase 1 did not
+    # compare units at all; this pins the Phase-3 behaviour.)
+    findings = _coupling_findings(audit_composite(_build('float[mg]', 'float[g]')))
+    assert len(findings) == 1 and findings[0]['store'] == ('y',)
 
 
 def test_coupling_findings_match_find_wire_shifts():

@@ -64,9 +64,14 @@ class WireShift:
     declared_by: Tuple[str, ...] = ()   # other ports that gave the store its type
 
     def __str__(self) -> str:
+        # declared/applied hold an update mode on a mode shift, or a units
+        # string (or None) on a Phase-3 dimension shift — render both.
+        declared = _DESCRIBE.get(self.declared) or (
+            f'units {self.declared!r}' if self.declared else 'no units')
+        applied = _DESCRIBE.get(self.applied) or (
+            f'units {self.applied!r}' if self.applied else 'no units')
         text = (f'{self.cls} at {_fmt(self.path)!r}: output {self.port!r} declares '
-                f'{_DESCRIBE[self.declared]}, but store {_fmt(self.store)!r} '
-                f'{_DESCRIBE[self.applied]}')
+                f'{declared}, but store {_fmt(self.store)!r} {applied}')
         if self.declared_by:
             text += f' (declared by {", ".join(self.declared_by)})'
         return text
@@ -199,6 +204,18 @@ def iter_shifts(port: Any, store: Any, path: StorePath = ()) -> Iterator[Tuple[S
     elif isinstance(port, TupleSchema) and isinstance(store, TupleSchema):
         for index, (sub, target) in enumerate(zip(port._values, store._values)):
             yield from iter_shifts(sub, target, path + (index,))
+    else:
+        # Phase 3: a scalar leaf the mode branches above did not handle (e.g. an
+        # additive store). A units (dimension) shift is silent in core (passes
+        # as scale 1.0) — consult couples' dimension verdict, reporting the units
+        # involved. The replace/keep and combine leaves above already route
+        # through couples (which now judges units too) and returned. Needs the
+        # kernel; without it the fallback cannot judge units.
+        if couples is not None and coupling_of is not None:
+            producer, resolved = coupling_of(port), coupling_of(store)
+            if (producer.dimension or resolved.dimension) \
+                    and not couples(producer, resolved).ok:
+                yield path, producer.dimension, resolved.dimension
 
 
 def _iter_wires(ports: Dict[str, Any], wires: Any, parent: StorePath,
