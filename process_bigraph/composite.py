@@ -2055,7 +2055,30 @@ class Composite(Process):
             except Exception:
                 continue
             if sub_schema is None:
-                continue
+                # ``traverse`` does not expand a parametrized container's
+                # per-key schema from its ``_value`` (a Map/Tree shares one
+                # ``_value`` across every key), so an added leaf under such a
+                # container — e.g. a division daughter at ``agents/<id>`` —
+                # comes back with no schema and would be skipped. Skipping it
+                # leaves the subtree un-realized: its edges' output port
+                # schemas are never promoted into the live schema (see the
+                # ``_value`` merge below), which a consumer edge's view then
+                # needs to resolve its wired store. Recover the subtree schema
+                # from the parent container's ``_value`` so that realize can
+                # run and produce the promoted sub-schema.
+                try:
+                    parent_schema, _parent_state = self.core.traverse(
+                        self.schema, self.state, list(path[:-1]))
+                except Exception:
+                    parent_schema = None
+                value_schema = None
+                if isinstance(parent_schema, dict):
+                    value_schema = parent_schema.get('_value')
+                elif parent_schema is not None:
+                    value_schema = getattr(parent_schema, '_value', None)
+                if value_schema is None:
+                    continue
+                sub_schema = value_schema
             # realize_root defaults to ``path`` so port_merges produced
             # inside the new subtree are applied with the prefix
             # stripped (correct for the local sub_schema). Merges that
@@ -2064,6 +2087,33 @@ class Composite(Process):
             # at their absolute paths.
             new_sub_schema, new_sub_state, escape_merges = self.core.realize(
                 sub_schema, sub_state, path=tuple(path))
+            # The realized sub-SCHEMA carries the subtree's promoted edge port
+            # schemas (e.g. the Allocator's ``allocate`` store promoted from
+            # the container default to ``map[map[list[integer]]]``). View
+            # resolution (``precompile_link`` / ``core.view``) is schema-driven,
+            # so without this promotion a consumer edge resolves the store to
+            # the un-promoted default (None) even though the realized STATE
+            # holds the correct content. The agent schema is shared across keys
+            # via the container's ``_value``; merge the promoted sub-schema
+            # there so every key (mother + daughters) resolves the new ports.
+            if new_sub_schema is not None and len(path) >= 1:
+                live_parent = self.schema
+                ok = True
+                for key in path[:-1]:
+                    if isinstance(live_parent, dict) and key in live_parent:
+                        live_parent = live_parent[key]
+                    else:
+                        live_parent = getattr(live_parent, key, None)
+                    if live_parent is None:
+                        ok = False
+                        break
+                if ok:
+                    if isinstance(live_parent, dict) and '_value' in live_parent:
+                        live_parent['_value'] = self.core.resolve(
+                            live_parent.get('_value') or {}, new_sub_schema)
+                    elif hasattr(live_parent, '_value'):
+                        live_parent._value = self.core.resolve(
+                            getattr(live_parent, '_value') or {}, new_sub_schema)
             if escape_merges:
                 escape_merge_schema = self.core.resolve_merges(
                     {}, escape_merges)
