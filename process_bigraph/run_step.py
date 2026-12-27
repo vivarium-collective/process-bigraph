@@ -59,7 +59,7 @@ import time as _time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
-from process_bigraph._cli_common import _write_json
+from process_bigraph._cli_common import _parse_out_args, _write_json
 
 
 def _resolve_class(fq_name: str) -> type:
@@ -105,16 +105,6 @@ def _parse_in_args(pairs: Iterable[str]) -> Dict[str, Any]:
             raise ValueError(f"--in expects PORT=VALUE, got {pair!r}")
         port, raw = pair.split('=', 1)
         out[port] = _parse_in_value(raw)
-    return out
-
-
-def _parse_out_args(pairs: Iterable[str]) -> Dict[str, str]:
-    out: Dict[str, str] = {}
-    for pair in pairs:
-        if '=' not in pair:
-            raise ValueError(f"--out expects PORT=PATH, got {pair!r}")
-        port, path = pair.split('=', 1)
-        out[port] = path
     return out
 
 

@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from process_bigraph import events as _events
-from process_bigraph._cli_common import _write_json
+from process_bigraph._cli_common import _parse_out_args, _write_json
 from process_bigraph.workflow import recipe as _recipe
 
 
@@ -196,16 +196,6 @@ def _default_sidecar(out_paths: Optional[Dict[str, str]], state_out_path: Option
     if not anchor:
         return None
     return str(Path(anchor).parent / filename)
-
-
-def _parse_out_args(pairs):
-    out = {}
-    for pair in pairs:
-        if '=' not in pair:
-            raise ValueError(f"--out expects PORT=PATH, got {pair!r}")
-        port, path = pair.split('=', 1)
-        out[port] = path
-    return out
 
 
 def _parse_set_args(pairs):
