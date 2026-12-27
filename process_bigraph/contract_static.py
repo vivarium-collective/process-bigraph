@@ -12,12 +12,21 @@ sound restriction logic and :func:`_collect_edge_obligations`), and runs the **s
 Because the extraction and discharge are shared with
 :func:`process_bigraph.contract_wiring.audit_composite` — and because omitted face ports
 are completed to their default stores the way construction completes them (see
-:func:`_wired_stores`) — the static findings coincide with the runtime audit on a
-composite whose contracts are declared at class level and whose wiring is explicit or
-default (same-named) wiring. So the static audit is a cheap, construction-free pre-check
-that agrees with the runtime one on admissible graphs. (Config-dependent contracts,
-declared only once an instance is configured, remain a static blind spot — reported as
-``missing_contracts`` and resolved only by the runtime audit.)
+:func:`_wired_stores`) — the static **value-discharge** findings coincide with the
+runtime audit on a composite whose contracts are declared at class level and whose wiring
+is explicit or default (same-named) wiring. So the static audit is a cheap,
+construction-free pre-check that agrees with the runtime one on the value axis for
+admissible graphs. (Config-dependent contracts, declared only once an instance is
+configured, remain a static blind spot — reported as ``missing_contracts`` and resolved
+only by the runtime audit.)
+
+The **coupling** axis (update-mode wire semantics) that
+:func:`~process_bigraph.contract_wiring.audit_composite` folds in is a **runtime-only**
+axis: detecting a shift needs a live composite's *resolved* store types (via
+``core.traverse`` over ``find_wire_shifts``), which the document alone does not have. The
+static pre-check therefore does **not** see coupling obligations — a construction-free
+all-clear here does not certify the coupling axis; run the live
+:func:`~process_bigraph.contract_wiring.audit_composite` (or ``check_wires``) for that.
 
 **Honesty — it never invents an obligation, it lists what it cannot see:**
 
