@@ -21,6 +21,11 @@ from dataclasses import dataclass, field
 
 from bigraph_schema.contract import resolve_contract
 from bigraph_schema.contract_expr import parse as _parse, names_in as _names_in
+
+try:
+    from bigraph_schema.coupling import coupling_of
+except ImportError:  # release gap: an older bigraph-schema without coupling.py
+    coupling_of = None
 # bigraph_schema.contract_discharge (the wire-discharge engine) is imported lazily
 # inside audit_composite so this module stays importable against a bigraph-schema
 # release that predates it; audit_composite raises a clear error if it is missing.
@@ -251,10 +256,100 @@ def _sum_cost(costs, total_edges):
     return agg
 
 
+def _fold_coupling(report, composite):
+    """Fold the **coupling axis** into a value-discharge ``WiringReport``: each
+    wiring that would change what an update means (the #319 hazard) becomes a
+    coupling obligation (``outcome='composition_error'``, tagged
+    ``axis='coupling'``) alongside the value findings.
+
+    Detection is unchanged from #319 — the detector is
+    :func:`process_bigraph.wire_check.find_wire_shifts`, now driven by the
+    bigraph-schema coupling kernel. Only *failures* (shifts) are recorded, never
+    a per-fact annotation, so a compatible coupling cannot lower a composite's
+    value trust. ``find_wire_shifts`` carries its own kernel fallback, so this
+    needs no bigraph-schema beyond what ``audit_composite`` already requires.
+    Coupling dispatches on the update mode only; units are not compared here."""
+    from process_bigraph.wire_check import find_wire_shifts
+    shifts = find_wire_shifts(composite)
+    for shift in shifts:
+        report.findings.append({
+            'store': shift.store,
+            'outcome': 'composition_error',
+            'severity': 'error',
+            'axis': 'coupling',
+            'expr': str(shift),
+            'port': shift.port,
+            'declared': shift.declared,
+            'applied': shift.applied,
+            'declared_by': list(shift.declared_by),
+        })
+    if shifts:
+        report.ok = False
+    return report
+
+
+def _fold_authored_coupling(report, composite):
+    """Reconcile each edge's AUTHORED coupling
+    (``ProcessContract.coupling[direction][port]``) against the coupling
+    INFERRED from the port's type, appending a ``composition_error``
+    (``axis='coupling'``, ``reason='authored_coupling_conflict'``) for every key
+    the author restates in a way that disagrees with the type.
+
+    Inference is the floor: authoring may supply a non-inferable dimension (the
+    type infers ``None``), but it never silently contradicts an inferred value.
+    Release-safe: a contract with no ``coupling`` attribute reads as ``{}``; with
+    no coupling kernel available, inference is unavailable and this is a no-op.
+    Dispatches on ``update_mode``/``dimension`` only (units are a Phase-3
+    concern); a conflict is recorded regardless of wiring."""
+    if coupling_of is None:
+        return report
+    from process_bigraph.wire_check import _edge_ports
+    core = composite.core
+    for edge_path, node in composite.edge_paths.items():
+        if not isinstance(node, dict):
+            continue
+        instance = node.get('instance')
+        contract = resolve_contract(instance) if instance is not None else None
+        authored = getattr(contract, 'coupling', None) or {}
+        if not authored:
+            continue
+        for role in ('inputs', 'outputs'):
+            role_entries = authored.get(role) or {}
+            if not role_entries:
+                continue
+            ports = _edge_ports(node, role, core)
+            for port, schema in ports.items():
+                entry = role_entries.get(port) or {}
+                if not entry:
+                    continue
+                inferred = coupling_of(schema)
+                for key, inferred_val in (('update_mode', inferred.update_mode),
+                                          ('dimension', inferred.dimension)):
+                    if key in entry and inferred_val is not None \
+                            and entry[key] != inferred_val:
+                        report.findings.append({
+                            'store': tuple(edge_path[:-1]),
+                            'outcome': 'composition_error',
+                            'severity': 'error',
+                            'axis': 'coupling',
+                            'reason': 'authored_coupling_conflict',
+                            'edge': tuple(edge_path),
+                            'direction': role,
+                            'port': port,
+                            'key': key,
+                            'authored': entry[key],
+                            'inferred': inferred_val,
+                        })
+                        report.ok = False
+    return report
+
+
 def audit_composite(composite):
     """Audit a live :class:`Composite`'s wiring. Returns a
-    :class:`bigraph_schema.contract_discharge.WiringReport`. Requires a
-    bigraph-schema that provides ``contract_discharge``."""
+    :class:`bigraph_schema.contract_discharge.WiringReport` carrying both the
+    value-discharge findings and the coupling-axis obligations (see
+    :func:`_fold_coupling`). Requires a bigraph-schema that provides
+    ``contract_discharge``."""
     try:
         from bigraph_schema.contract_discharge import audit_wiring
     except ImportError as exc:  # pragma: no cover - exercised by the release gap
@@ -264,7 +359,9 @@ def audit_composite(composite):
             "that provides it."
         ) from exc
     ext = _extract(composite)
-    return audit_wiring(ext['stores'], bridge_inputs=set(ext['bridge_in']))
+    report = audit_wiring(ext['stores'], bridge_inputs=set(ext['bridge_in']))
+    _fold_coupling(report, composite)
+    return _fold_authored_coupling(report, composite)
 
 
 @dataclass(frozen=True)
@@ -305,6 +402,10 @@ def derive_composite_contract(composite):
     ext = _extract(composite)
     writers, bridge_in, bridge_out = ext['writers'], ext['bridge_in'], ext['bridge_out']
     report = audit_wiring(ext['stores'], bridge_inputs=set(bridge_in))
+    # coupling obligations (wiring shifts + authored conflicts) are error-severity
+    # findings, so they flow into `obligations` below alongside value errors.
+    _fold_coupling(report, composite)
+    _fold_authored_coupling(report, composite)
 
     # requires: each pulled-up bridge-input precondition, mapped to its outer input port.
     requires = set()
