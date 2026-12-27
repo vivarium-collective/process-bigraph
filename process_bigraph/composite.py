@@ -13,6 +13,7 @@ Used as part of the Vivarium 2.0 ecosystem for modular biological modeling.
 """
 
 import os
+import copy
 import json
 import math
 import warnings
@@ -3469,29 +3470,17 @@ class Composite(Process):
         process_time = self.front[path]['time']
 
         if process_time <= self.state['global_time']:
-            # Heap path only: skip the wasted input slice for a process whose
-            # next step overruns the run horizon. Such a process is deferred to
-            # the next run() anyway (its update is skipped and front['time']
-            # stays put), so the slice here would be discarded — yet the code
-            # below slices BEFORE the future>end_time guard, so without this a
-            # large-interval process is re-sliced every remaining tick (O(P x
-            # ticks) waste; ~99% of all view-slicing on many-rate runs). Only
-            # sound when the interval cannot change, i.e. the default
-            # (non-adaptive) calculate_timestep; adaptive processes and the scan
-            # path keep the original behavior.
-            if (self._use_heap
-                    and 'future' not in self.front[path]
-                    and type(process['instance']).calculate_timestep
-                        is Process.calculate_timestep):
-                prospective = process_time + process['interval']
-                if self.global_time_precision:
-                    prospective = round(prospective, self.global_time_precision)
-                if not force_complete and prospective > end_time:
-                    delay = prospective - self.state['global_time']
-                    if delay < full_step:
-                        full_step = delay
-                    return full_step
-            # Use future state if already scheduled and saved
+            # Read-at-start stash (§3.8.6, issue #240). A process whose next
+            # interval overruns this run() window still reads its inputs *now*,
+            # at the start of the interval, and stashes them under 'future'; the
+            # overrun branch below defers the firing without advancing
+            # front['time'], and the next run() resumes from the stash instead
+            # of re-reading at the boundary. Reading once at the start (rather
+            # than skipping the slice and re-reading next run) is what makes a
+            # run chunking-invariant: run(T) == any sum of run(dt) == T. The
+            # stash also bounds the cost to one input slice per overrun — not
+            # one per tick — because every later tick and run resumes through
+            # this same slot rather than re-slicing.
             if 'future' in self.front[path]:
                 future_front = self.front[path].pop('future')
                 process_interval = future_front['interval']
@@ -3533,6 +3522,19 @@ class Composite(Process):
                 # Store the update to apply when simulation reaches `future` time
                 self.front[path]['time'] = future
                 self.front[path]['update'] = update
+                # Fired within the window — no pending stash to carry forward.
+                self.front[path].pop('future', None)
+            else:
+                # Overrun: the interval reaches past this run() window. Keep the
+                # inputs read at the start of the interval — a snapshot, because
+                # self.state keeps mutating before the next run() — together with
+                # the chosen interval under 'future', and leave front['time']
+                # unadvanced so the next run() resumes here and fires with THESE
+                # inputs rather than re-reading at the boundary (issue #240).
+                self.front[path]['future'] = {
+                    'state': copy.deepcopy(state),
+                    'interval': process_interval,
+                }
 
         else:
             # This process is scheduled in the future — ensure we don't skip ahead
