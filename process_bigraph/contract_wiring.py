@@ -251,10 +251,44 @@ def _sum_cost(costs, total_edges):
     return agg
 
 
+def _fold_coupling(report, composite):
+    """Fold the **coupling axis** into a value-discharge ``WiringReport``: each
+    wiring that would change what an update means (the #319 hazard) becomes a
+    coupling obligation (``outcome='composition_error'``, tagged
+    ``axis='coupling'``) alongside the value findings.
+
+    Detection is unchanged from #319 — the detector is
+    :func:`process_bigraph.wire_check.find_wire_shifts`, now driven by the
+    bigraph-schema coupling kernel. Only *failures* (shifts) are recorded, never
+    a per-fact annotation, so a compatible coupling cannot lower a composite's
+    value trust. ``find_wire_shifts`` carries its own kernel fallback, so this
+    needs no bigraph-schema beyond what ``audit_composite`` already requires.
+    Coupling dispatches on the update mode only; units are not compared here."""
+    from process_bigraph.wire_check import find_wire_shifts
+    shifts = find_wire_shifts(composite)
+    for shift in shifts:
+        report.findings.append({
+            'store': shift.store,
+            'outcome': 'composition_error',
+            'severity': 'error',
+            'axis': 'coupling',
+            'expr': str(shift),
+            'port': shift.port,
+            'declared': shift.declared,
+            'applied': shift.applied,
+            'declared_by': list(shift.declared_by),
+        })
+    if shifts:
+        report.ok = False
+    return report
+
+
 def audit_composite(composite):
     """Audit a live :class:`Composite`'s wiring. Returns a
-    :class:`bigraph_schema.contract_discharge.WiringReport`. Requires a
-    bigraph-schema that provides ``contract_discharge``."""
+    :class:`bigraph_schema.contract_discharge.WiringReport` carrying both the
+    value-discharge findings and the coupling-axis obligations (see
+    :func:`_fold_coupling`). Requires a bigraph-schema that provides
+    ``contract_discharge``."""
     try:
         from bigraph_schema.contract_discharge import audit_wiring
     except ImportError as exc:  # pragma: no cover - exercised by the release gap
@@ -264,7 +298,8 @@ def audit_composite(composite):
             "that provides it."
         ) from exc
     ext = _extract(composite)
-    return audit_wiring(ext['stores'], bridge_inputs=set(ext['bridge_in']))
+    report = audit_wiring(ext['stores'], bridge_inputs=set(ext['bridge_in']))
+    return _fold_coupling(report, composite)
 
 
 @dataclass(frozen=True)
