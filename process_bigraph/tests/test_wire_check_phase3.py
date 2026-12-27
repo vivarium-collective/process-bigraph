@@ -76,9 +76,14 @@ def test_one_sided_units_are_flagged():
     assert _unit_shifts('mg', None) == [('out', ('x',), 'mg', None)]
 
 
-def test_incompatible_units_are_flagged():
-    # both declared, dimensionally incompatible (mass vs amount)
-    assert _unit_shifts('fg', 'mol') == [('out', ('x',), 'fg', 'mol')]
+def test_incompatible_units_are_blocked_at_build():
+    # incompatible units are a hard build error (3b), so a real composite can't
+    # be constructed to reach the audit — 3b supersedes the audit for this case.
+    # (The static couples kernel still judges incompatibility; see the bs tests
+    # and the end-to-end raise test below.)
+    from pint import DimensionalityError
+    with pytest.raises(DimensionalityError):
+        _composite('fg', 'mol')
 
 
 def test_compatible_units_are_not_flagged():
@@ -94,10 +99,28 @@ def test_no_units_are_not_flagged():
     assert _unit_shifts(None, None) == []
 
 
+def test_incompatible_units_raise_end_to_end():
+    # 3b (always-on): a real composite wiring dimensionally-incompatible units
+    # must not run silently — the DimensionalityError surfaces through the
+    # precompile wrappers at build/run, not get swallowed to scale 1.0.
+    from pint import DimensionalityError
+    with pytest.raises(DimensionalityError):
+        comp = _composite('fg', 'mol')
+        comp.run(1.0)
+
+
+def test_compatible_units_still_run_end_to_end():
+    # the 3b narrowing must not break a legitimate convertible-units composite
+    comp = _composite('mg', 'g')
+    comp.run(1.0)  # no raise
+
+
 def test_units_shift_surfaces_in_the_audit():
+    # the one-sided units shift (which 3b leaves buildable) reaches the audit's
+    # WiringReport, like every other coupling obligation.
     pytest.importorskip("bigraph_schema.contract_discharge")
     from process_bigraph.contract_wiring import audit_composite
-    report = audit_composite(_composite('fg', 'mol'))
+    report = audit_composite(_composite('mg', None))
     coupling = [f for f in report.findings if f.get('axis') == 'coupling']
     assert len(coupling) == 1 and coupling[0]['store'] == ('x',)
     assert report.ok is False
