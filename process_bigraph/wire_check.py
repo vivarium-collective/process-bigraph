@@ -32,6 +32,16 @@ from bigraph_schema.schema import (
     And, Array, Boolean, Const, List as ListSchema, Map, Number, Or, Overwrite,
     Path, Quote, Set as SetSchema, String, Tree, Tuple as TupleSchema, Wrap, Xor)
 
+try:
+    # bigraph-schema owns the type system, so it owns the schema -> coupling
+    # classification. Driving the leaf through coupling_of means a rename of a
+    # bigraph-schema-internal schema class cannot silently degrade detection to
+    # a false negative (the concern #319's review raised).
+    from bigraph_schema.coupling import coupling_of, couples
+except ImportError:  # release gap: an older bigraph-schema without coupling.py
+    coupling_of = None
+    couples = None
+
 CHECK_MODES = ('off', 'record', 'raise')
 
 StorePath = Tuple[Any, ...]
@@ -94,9 +104,10 @@ def _unwrap(schema: Any) -> Any:
     return schema
 
 
-def update_rule(schema: Any) -> Optional[str]:
-    """How ``apply`` treats an update for ``schema``, or ``None`` when the type
-    has no single answer (``union``, ``any``, custom nodes) and is not judged."""
+def _update_rule_local(schema: Any) -> Optional[str]:
+    """Fallback kernel for a bigraph-schema that predates ``coupling.py``.
+    Mirrors ``coupling_of(schema).update_mode`` exactly (a parity test guards
+    the two); used only when the coupling module cannot be imported."""
     schema = _unwrap(schema)
     if isinstance(schema, (Overwrite, Quote, String, Path)):
         return 'replace'
@@ -116,17 +127,45 @@ def update_rule(schema: Any) -> Optional[str]:
     return None
 
 
+def update_rule(schema: Any) -> Optional[str]:
+    """How ``apply`` treats an update for ``schema``, or ``None`` when the type
+    has no single answer (``union``, ``any``, custom nodes) and is not judged.
+    Delegates to the bigraph-schema coupling kernel; falls back to the local
+    mirror against an older bigraph-schema without it."""
+    if coupling_of is not None:
+        return coupling_of(schema).update_mode
+    return _update_rule_local(schema)
+
+
+def _states_own_rule(schema: Any) -> bool:
+    """True when the port states its own apply rule — a self-asserting wrapper
+    (``Overwrite``/``Const``/``Quote``). A CLASS fact (not the port's update
+    mode): a plain ``string``/``boolean``/``path`` has mode ``replace`` but does
+    NOT state its own rule, so a ``const`` store ignoring its update is still a
+    shift. Read from the coupling kernel (so it is not an ``isinstance`` against
+    bigraph-schema internals); falls back locally."""
+    if coupling_of is not None:
+        return coupling_of(schema).states_own_rule
+    return isinstance(_unwrap(schema), (Overwrite, Const, Quote))
+
+
 def iter_shifts(port: Any, store: Any, path: StorePath = ()) -> Iterator[Tuple[StorePath, str, str]]:
     """Yield ``(path inside the port, declared rule, applied rule)`` wherever
     ``store`` replaces or ignores an update that ``port`` declares otherwise."""
     port, store = _unwrap(port), _unwrap(store)
-    if isinstance(port, (Overwrite, Const, Quote)):
+    if _states_own_rule(port):
         return      # the port states its own rule, and the engine honours it
     declared, applied = update_rule(port), update_rule(store)
     if declared is None or applied is None:
         return
     if applied in ('replace', 'keep'):
-        if declared != applied:
+        # a leaf hazard: the store replaces or ignores the update. couples is the
+        # per-level verdict (not own-rule, not unjudged, store mode in replace/keep
+        # & != producer mode); it is exactly ``declared != applied`` here.
+        if couples is not None:
+            if not couples(coupling_of(port), coupling_of(store)).ok:
+                yield path, declared, applied
+        elif declared != applied:
             yield path, declared, applied
         return
 
@@ -192,7 +231,7 @@ def find_wire_shifts(composite: Any) -> List[WireShift]:
         for role in ('inputs', 'outputs'):
             ports = _edge_ports(node, role, core)
             for port, schema, store in _iter_wires(ports, node.get(role), edge_path[:-1]):
-                if isinstance(_unwrap(schema), (Overwrite, Const, Quote)):
+                if _states_own_rule(schema):
                     label = f'{_fmt(edge_path)!r} {role[:-1]} {_fmt(port)!r}'
                     wrapped_at.setdefault(store, []).append((edge_path, label))
                 if role == 'outputs':
