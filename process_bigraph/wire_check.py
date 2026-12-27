@@ -169,6 +169,18 @@ def iter_shifts(port: Any, store: Any, path: StorePath = ()) -> Iterator[Tuple[S
             yield path, declared, applied
         return
 
+    if declared in ('or', 'and', 'xor') and applied in ('or', 'and', 'xor'):
+        # Phase 2: both sides declare an explicit boolean-combine mode; a leaf
+        # hazard when they differ (the store combines the update differently
+        # than the producer declared). Gated through couples (the kernel), with
+        # the same ``declared != applied`` fallback when it is unavailable.
+        if couples is not None:
+            if not couples(coupling_of(port), coupling_of(store)).ok:
+                yield path, declared, applied
+        elif declared != applied:
+            yield path, declared, applied
+        return
+
     if isinstance(port, dict) and isinstance(store, (dict, Map)):
         for key, sub in port.items():
             if isinstance(key, str) and key.startswith('_'):
