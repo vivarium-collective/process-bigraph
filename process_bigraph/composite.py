@@ -1722,6 +1722,10 @@ class Composite(Process):
         # Optionally run all steps that are ready on the first cycle.
         if self._config.get('run_steps_on_init', False):
             self.run_steps(self.to_run)
+            # Clear the drained queue so the first ``run()``'s opening
+            # ``run_step_network`` does not re-fire these init steps at t=0
+            # (issue #296).
+            self.to_run = []
 
     @classmethod
     def load(cls, path: str, core: Optional[Any] = None) -> "Composite":
@@ -2778,6 +2782,13 @@ class Composite(Process):
 
         self.initialize_steps(steps_to_run)
         self.run_steps(self.to_run)
+        # The ready queue has now been drained (``run_steps`` self-cascades
+        # through the whole layer walk). Clear it so the next ``run()``'s
+        # opening ``run_step_network`` does not re-fire this same layer at the
+        # unchanged ``global_time`` — the chunking-dependent duplicate steps /
+        # emitter rows of issue #296. Mirrors ``run_step_network`` (which
+        # already clears after draining).
+        self.to_run = []
 
     def run_steps(self, step_paths: List[Tuple[str, ...]]) -> None:
         """
