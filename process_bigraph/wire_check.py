@@ -1,0 +1,235 @@
+"""Opt-in check that wiring does not change what an update means (issue #210, Q7).
+
+A port's type decides how its updates merge into a store: a plain numeric port
+is summed, an ``overwrite[...]`` port replaces (see
+``docs/concepts/port-merge-contracts.md``). But the store has one type, shared
+by every port wired to it. If any one of them, even an input, declares
+``overwrite[float]``, the whole store becomes ``overwrite[float]``, and a
+process that declared a plain ``float`` and returns a change now has that
+change written over the store instead of added to it. Nothing raises.
+
+A Composite setting ``check_wires`` in {off, record, raise}; off by default and
+zero-cost. When on, ``Composite.initialize`` compares every wired output port
+with the store it lands in, once, and reports each place where the store would
+replace or ignore an update that the port declares as something else.
+
+The opposite direction is not reported because it is not a hazard: an
+``overwrite`` output wired to a plain store keeps its meaning. The store takes
+on the port's wrapper, or, for a process writing its own ``interval``, the
+engine applies the wrapper when it writes the update.
+
+Units are not compared.
+
+The check runs when process instances already exist but before any step runs.
+Edges added later by a structural update are not covered; call
+``find_wire_shifts(composite)`` to check a composite at any other time.
+"""
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from bigraph_schema import resolve_path
+from bigraph_schema.schema import (
+    And, Array, Boolean, Const, List as ListSchema, Map, Number, Or, Overwrite,
+    Path, Quote, Set as SetSchema, String, Tree, Tuple as TupleSchema, Wrap, Xor)
+
+CHECK_MODES = ('off', 'record', 'raise')
+
+StorePath = Tuple[Any, ...]
+
+
+class WireSemanticsError(Exception):
+    """Raised in ``raise`` mode when wiring changes what an update means."""
+
+
+@dataclass(frozen=True)
+class WireShift:
+    """One output port whose updates the store would apply differently."""
+
+    path: StorePath            # the process or step
+    cls: str
+    port: str                  # dotted when the difference is inside the port
+    store: StorePath
+    declared: str              # how the port's own type applies an update
+    applied: str               # how the store will apply it
+    declared_by: Tuple[str, ...] = ()   # other ports that gave the store its type
+
+    def __str__(self) -> str:
+        text = (f'{self.cls} at {_fmt(self.path)!r}: output {self.port!r} declares '
+                f'{_DESCRIBE[self.declared]}, but store {_fmt(self.store)!r} '
+                f'{_DESCRIBE[self.applied]}')
+        if self.declared_by:
+            text += f' (declared by {", ".join(self.declared_by)})'
+        return text
+
+
+_DESCRIBE = {
+    'add': 'updates that are added',
+    'append': 'updates that are appended',
+    'union': 'updates that are merged into a set',
+    'merge': 'updates that are merged key by key',
+    'or': 'updates that are combined with "or"',
+    'and': 'updates that are combined with "and"',
+    'xor': 'updates that are combined with "xor"',
+    'replace': 'replaces its value with each update',
+    'keep': 'is constant and ignores updates',
+}
+
+
+def validate_mode(mode: Optional[str]) -> str:
+    mode = mode or 'off'
+    if mode not in CHECK_MODES:
+        raise ValueError(f'check_wires must be one of {CHECK_MODES}, got {mode!r}')
+    return mode
+
+
+def _fmt(path: StorePath) -> str:
+    return '/'.join(str(step) for step in path)
+
+
+def _unwrap(schema: Any) -> Any:
+    """Strip wrappers whose ``apply`` defers to the wrapped type (``maybe``,
+    the ``divide_*`` family), keeping the ones that change it."""
+    while isinstance(schema, Wrap) and not isinstance(schema, (Overwrite, Const, Quote)):
+        schema = schema._value
+    return schema
+
+
+def update_rule(schema: Any) -> Optional[str]:
+    """How ``apply`` treats an update for ``schema``, or ``None`` when the type
+    has no single answer (``union``, ``any``, custom nodes) and is not judged."""
+    schema = _unwrap(schema)
+    if isinstance(schema, (Overwrite, Quote, String, Path)):
+        return 'replace'
+    if isinstance(schema, Const):
+        return 'keep'
+    for bool_type, rule in ((Or, 'or'), (And, 'and'), (Xor, 'xor'), (Boolean, 'replace')):
+        if isinstance(schema, bool_type):
+            return rule
+    if isinstance(schema, (Number, Array)):
+        return 'add'
+    if isinstance(schema, ListSchema):
+        return 'append'
+    if isinstance(schema, SetSchema):
+        return 'union'
+    if isinstance(schema, (Map, Tree, dict)):
+        return 'merge'
+    return None
+
+
+def iter_shifts(port: Any, store: Any, path: StorePath = ()) -> Iterator[Tuple[StorePath, str, str]]:
+    """Yield ``(path inside the port, declared rule, applied rule)`` wherever
+    ``store`` replaces or ignores an update that ``port`` declares otherwise."""
+    port, store = _unwrap(port), _unwrap(store)
+    if isinstance(port, (Overwrite, Const, Quote)):
+        return      # the port states its own rule, and the engine honours it
+    declared, applied = update_rule(port), update_rule(store)
+    if declared is None or applied is None:
+        return
+    if applied in ('replace', 'keep'):
+        if declared != applied:
+            yield path, declared, applied
+        return
+
+    if isinstance(port, dict) and isinstance(store, (dict, Map)):
+        for key, sub in port.items():
+            if isinstance(key, str) and key.startswith('_'):
+                continue
+            target = store._value if isinstance(store, Map) else store.get(key)
+            if target is not None:
+                yield from iter_shifts(sub, target, path + (key,))
+    elif isinstance(port, Map) and isinstance(store, Map):
+        yield from iter_shifts(port._value, store._value, path + ('*',))
+    elif isinstance(port, Map) and isinstance(store, dict):
+        for key, target in store.items():
+            if not (isinstance(key, str) and key.startswith('_')):
+                yield from iter_shifts(port._value, target, path + (key,))
+    elif isinstance(port, Tree) and isinstance(store, Tree):
+        yield from iter_shifts(port._leaf, store._leaf, path + ('*',))
+    elif isinstance(port, TupleSchema) and isinstance(store, TupleSchema):
+        for index, (sub, target) in enumerate(zip(port._values, store._values)):
+            yield from iter_shifts(sub, target, path + (index,))
+
+
+def _iter_wires(ports: Dict[str, Any], wires: Any, parent: StorePath,
+                prefix: StorePath = ()) -> Iterator[Tuple[StorePath, Any, StorePath]]:
+    """Yield ``(port path, port schema, absolute store path)`` for each wire,
+    following nested wiring into the port's own structure."""
+    if not isinstance(wires, dict) or not isinstance(ports, dict):
+        return
+    for key, wire in wires.items():
+        schema = ports.get(key)
+        if schema is None:
+            continue
+        if isinstance(wire, dict):
+            yield from _iter_wires(schema, wire, parent, prefix + (key,))
+        elif isinstance(wire, (list, tuple)):
+            store = resolve_path(tuple(parent) + tuple(wire))
+            if isinstance(store, tuple):
+                yield prefix + (key,), schema, store
+
+
+def _edge_ports(node: Dict[str, Any], role: str, core: Any) -> Dict[str, Any]:
+    """The edge's declared ports, with any ``_inputs``/``_outputs`` override."""
+    instance = node.get('instance')
+    declared = dict((getattr(instance, role)() if instance is not None else None) or {})
+    override = node.get(f'_{role}')
+    if isinstance(override, dict):
+        declared.update(override)
+    return {key: core.access(schema) for key, schema in declared.items()}
+
+
+def find_wire_shifts(composite: Any) -> List[WireShift]:
+    """Every wired output whose updates ``composite`` applies differently from
+    what the port declares. Reads the live wiring and never changes it."""
+    core = composite.core
+    outputs = []
+    wrapped_at: Dict[StorePath, List[Tuple[StorePath, str]]] = {}
+
+    for edge_path, node in composite.edge_paths.items():
+        if not isinstance(node, dict):
+            continue
+        edge_path = tuple(edge_path)
+        for role in ('inputs', 'outputs'):
+            ports = _edge_ports(node, role, core)
+            for port, schema, store in _iter_wires(ports, node.get(role), edge_path[:-1]):
+                if isinstance(_unwrap(schema), (Overwrite, Const, Quote)):
+                    label = f'{_fmt(edge_path)!r} {role[:-1]} {_fmt(port)!r}'
+                    wrapped_at.setdefault(store, []).append((edge_path, label))
+                if role == 'outputs':
+                    outputs.append((edge_path, type(node.get('instance')).__name__,
+                                    port, schema, store))
+
+    shifts = []
+    for edge_path, cls, port, schema, store in outputs:
+        try:
+            store_schema, _ = core.traverse(composite.schema, composite.state, list(store))
+        except Exception:  # noqa: BLE001 - a store that cannot be read is not judged
+            continue
+        for inner, declared, applied in iter_shifts(schema, store_schema):
+            shifts.append(WireShift(
+                path=edge_path, cls=cls,
+                port='.'.join(str(step) for step in port + inner),
+                store=store + inner, declared=declared, applied=applied,
+                declared_by=tuple(label for _, label in wrapped_at.get(store, ()))))
+    return shifts
+
+
+def check_wires(composite: Any, mode: str) -> List[WireShift]:
+    """Run the check for ``mode``: ``raise`` raises ``WireSemanticsError``
+    listing every shift; ``record`` returns them and emits one ``wire.shift``
+    event each."""
+    if mode == 'off':
+        return []
+    shifts = find_wire_shifts(composite)
+    if shifts and mode == 'raise':
+        raise WireSemanticsError(
+            'wiring changes what these updates mean:\n  '
+            + '\n  '.join(str(shift) for shift in shifts))
+    emitter = getattr(composite, '_em', None)
+    if emitter is not None:
+        for shift in shifts:
+            emitter.event('wire.shift', level='warning', component='wire_check',
+                          path=list(shift.path), cls=shift.cls, port=shift.port,
+                          store=list(shift.store), declared=shift.declared,
+                          applied=shift.applied, declared_by=list(shift.declared_by))
+    return shifts

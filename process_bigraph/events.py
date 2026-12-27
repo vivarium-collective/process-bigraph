@@ -117,6 +117,10 @@ The engine's own events (callers use their own dotted namespaces)::
     update.violation         check_updates found a bad process/step update in
                              record mode (level ``warning``; path, cls,
                              violations, global_time)
+    wire.shift               check_wires found an output whose updates the store
+                             applies differently, in record mode (level
+                             ``warning``; path, cls, port, store, declared,
+                             applied, declared_by)
     process.invoke           opt-in: one record per invoke
     process.timing           opt-in: per-process invoke time (inside run.end)
 """

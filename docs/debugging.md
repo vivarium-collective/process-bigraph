@@ -1,11 +1,12 @@
 # Debugging a composite
 
-Two opt-in tools help when a simulation runs but gives the wrong answer, or
+Three opt-in tools help when a simulation runs but gives the wrong answer, or
 runs slowly. All are off by default and cost nothing when off.
 
 | Question | Tool | How to turn it on |
 | --- | --- | --- |
 | Is a process returning a malformed update? | `check_updates` | Composite config `check_updates: raise` or `record` |
+| Does the wiring change what an update means? | `check_wires` | Composite config `check_wires: raise` or `record` |
 | Which process is slow? | `timing_summary()` | `PROCESS_BIGRAPH_PROFILE_PROCESSES=1`, or `composite._profile_per_process = True` |
 
 ## Checking process updates (`check_updates`)
@@ -62,6 +63,45 @@ it; they are still scanned for NaN and infinity. In `record` mode a
 type-mismatched value is still applied afterwards, so it may also raise from
 `apply`; the violation is recorded first, so `sim.update_violations` names the
 process responsible.
+
+## Checking the wiring (`check_wires`)
+
+A plain port is summed into its store and an `overwrite[...]` port replaces it
+(see [port merge semantics](concepts/port-merge-contracts.md)). A store has one
+type, shared by every port wired to it, so a single `overwrite[...]` port, even
+one that only reads the store, makes the store replace *every* update. A process
+that returns a change through a plain `float` port then has that change written
+over the store, and nothing raises:
+
+```python
+# 'growth' returns +1.0 through a 'float' port wired to 'mass', which starts at 100.
+# 'monitor' only reads 'mass', but declares it as 'overwrite[float]'.
+sim = Composite({'state': doc}, core=core)
+sim.run(3.0)
+sim.state['mass']      # 1.0, not 103.0
+```
+
+With `check_wires` on, the wiring is checked once while the composite is built,
+before anything runs:
+
+```python
+Composite({'state': doc, 'check_wires': 'raise'}, core=core)
+# WireSemanticsError: wiring changes what these updates mean:
+#   Growth at 'growth': output 'amount' declares updates that are added, but
+#   store 'mass' replaces its value with each update (declared by 'monitor'
+#   input 'level')
+```
+
+To fix it, declare the reading port with the plain type, or, if the output really
+is the current value and not a change, declare the output as `overwrite[...]`.
+
+`record` builds the composite anyway, lists the problems in `sim.wire_shifts`, and
+emits a `wire.shift` event for each when an event sink is configured. To turn the
+check on for every composite built from one core, set `core.check_wires`.
+
+Processes added later by a structural update are not checked automatically. Call
+`process_bigraph.wire_check.find_wire_shifts(sim)` to check a composite at any
+time.
 
 ## Finding slow processes (`timing_summary`)
 
