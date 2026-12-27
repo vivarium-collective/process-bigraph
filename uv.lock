@@ -191,7 +191,7 @@ wheels = [
 
 [[package]]
 name = "bigraph-schema"
-version = "1.11.1"
+version = "1.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
@@ -200,9 +200,9 @@ dependencies = [
     { name = "pint" },
     { name = "plum-dispatch" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a3/fc/b638987aa3ba651ba62a7e018bb53dfec660a94cf32e680a18b6a3085387/bigraph_schema-1.11.1.tar.gz", hash = "sha256:148bab3f68e892165ecb8ce5a041abb54fec16c5dd57a5234b5d7fd24d6947da", size = 214867, upload-time = "2026-12-23T21:39:42.674Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b6/1e/2b95638483aa239d48355ca14e5f5c6f2de2d4e8732764330091961903c2/bigraph_schema-1.14.0.tar.gz", hash = "sha256:6804b507d2282a614bc28ebac569f995feeb8cefadd7209df6e0328f162e17bd", size = 230682, upload-time = "2026-12-27T16:53:45.375Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/65/0d2e21a57c3cab5cfb69b3761cffdae1e1173c4468bf30c5c8b30cee28f7/bigraph_schema-1.11.1-py3-none-any.whl", hash = "sha256:3929b8f4a1aaadd3604d27e9e638e91d126227760a7a7afa6b874d0efb621569", size = 203168, upload-time = "2026-12-23T21:39:41.355Z" },
+    { url = "https://files.pythonhosted.org/packages/0d/a5/7e1edc1b0e39d3716b353ee532b391d761c25366631db6747735f26ba520/bigraph_schema-1.14.0-py3-none-any.whl", hash = "sha256:efbf1aa84593f274050a3c1bc8d563926a9a65c61e14faf66f278e5048c2f82c", size = 214630, upload-time = "2026-12-27T16:53:43.986Z" },
 ]
 
 [[package]]
