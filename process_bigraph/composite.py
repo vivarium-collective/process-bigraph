@@ -2055,7 +2055,30 @@ class Composite(Process):
             except Exception:
                 continue
             if sub_schema is None:
-                continue
+                # ``traverse`` does not expand a parametrized container's
+                # per-key schema from its ``_value`` (a Map/Tree shares one
+                # ``_value`` across every key), so an added leaf under such a
+                # container — e.g. a division daughter at ``agents/<id>`` —
+                # comes back with no schema and would be skipped. Skipping it
+                # leaves the subtree un-realized: its edges' output port
+                # schemas are never promoted into the live schema (see the
+                # ``_value`` merge below), which a consumer edge's view then
+                # needs to resolve its wired store. Recover the subtree schema
+                # from the parent container's ``_value`` so that realize can
+                # run and produce the promoted sub-schema.
+                try:
+                    parent_schema, _parent_state = self.core.traverse(
+                        self.schema, self.state, list(path[:-1]))
+                except Exception:
+                    parent_schema = None
+                value_schema = None
+                if isinstance(parent_schema, dict):
+                    value_schema = parent_schema.get('_value')
+                elif parent_schema is not None:
+                    value_schema = getattr(parent_schema, '_value', None)
+                if value_schema is None:
+                    continue
+                sub_schema = value_schema
             # realize_root defaults to ``path`` so port_merges produced
             # inside the new subtree are applied with the prefix
             # stripped (correct for the local sub_schema). Merges that
@@ -2064,6 +2087,33 @@ class Composite(Process):
             # at their absolute paths.
             new_sub_schema, new_sub_state, escape_merges = self.core.realize(
                 sub_schema, sub_state, path=tuple(path))
+            # The realized sub-SCHEMA carries the subtree's promoted edge port
+            # schemas (e.g. the Allocator's ``allocate`` store promoted from
+            # the container default to ``map[map[list[integer]]]``). View
+            # resolution (``precompile_link`` / ``core.view``) is schema-driven,
+            # so without this promotion a consumer edge resolves the store to
+            # the un-promoted default (None) even though the realized STATE
+            # holds the correct content. The agent schema is shared across keys
+            # via the container's ``_value``; merge the promoted sub-schema
+            # there so every key (mother + daughters) resolves the new ports.
+            if new_sub_schema is not None and len(path) >= 1:
+                live_parent = self.schema
+                ok = True
+                for key in path[:-1]:
+                    if isinstance(live_parent, dict) and key in live_parent:
+                        live_parent = live_parent[key]
+                    else:
+                        live_parent = getattr(live_parent, key, None)
+                    if live_parent is None:
+                        ok = False
+                        break
+                if ok:
+                    if isinstance(live_parent, dict) and '_value' in live_parent:
+                        live_parent['_value'] = self.core.resolve(
+                            live_parent.get('_value') or {}, new_sub_schema)
+                    elif hasattr(live_parent, '_value'):
+                        live_parent._value = self.core.resolve(
+                            getattr(live_parent, '_value') or {}, new_sub_schema)
             if escape_merges:
                 escape_merge_schema = self.core.resolve_merges(
                     {}, escape_merges)
@@ -2090,6 +2140,75 @@ class Composite(Process):
             if missing or not isinstance(parent_state, dict):
                 continue
             parent_state[path[-1]] = new_sub_state
+
+    def _collect_subtree_store_paths(self, root_path: tuple) -> List[tuple]:
+        """Every non-schema store path under ``root_path``, skipping the
+        internal state of edges (process/step nodes). These are the trigger
+        seeds for the subtree's own steps — ``trigger_steps`` explodes each
+        into its prefixes, so recording containers and leaves alike covers
+        triggers at any depth."""
+        seeds: List[tuple] = []
+
+        def walk(node, path):
+            if not isinstance(node, dict):
+                return
+            if 'instance' in node:
+                return  # an edge — its ports are wired, not triggers
+            for key, child in node.items():
+                if is_schema_key(key):
+                    continue
+                child_path = path + (key,)
+                seeds.append(child_path)
+                walk(child, child_path)
+
+        sub = get_path(self.state, list(root_path))
+        walk(sub, tuple(root_path))
+        return seeds
+
+    def _fire_added_subtree_steps(self, events: List[Any]) -> None:
+        """Run the steps of each newly added/divided subtree once, in
+        dependency order, without disturbing the step-walk state of an
+        outer cascade that may be mid-drain (division is itself a Step, so
+        this can be reentered from inside ``run_steps``). We save the
+        walk/trigger bookkeeping, fire the new steps via the normal
+        ``trigger_steps`` path (seeded by the subtree's own store paths),
+        then restore so the caller's cascade continues unaffected."""
+        trigger_paths: List[tuple] = []
+        for event in events:
+            if isinstance(event, NodeAdded):
+                trigger_paths.extend(
+                    self._collect_subtree_store_paths(event.path + (event.key,)))
+            elif isinstance(event, Divided):
+                for d_key in event.daughter_keys:
+                    trigger_paths.extend(
+                        self._collect_subtree_store_paths(event.path + (d_key,)))
+        if not trigger_paths:
+            return
+
+        # Snapshot the step-walk bookkeeping the trigger cascade mutates.
+        saved = {
+            'steps_run': set(getattr(self, 'steps_run', set())),
+            'steps_remaining': set(getattr(self, 'steps_remaining', set())),
+            'trigger_state': getattr(self, 'trigger_state', None),
+            'to_run': list(getattr(self, 'to_run', []) or []),
+            '_layer_walk_replay': getattr(self, '_layer_walk_replay', None),
+            '_layer_walk_recording': getattr(self, '_layer_walk_recording', None),
+            '_layer_walk_cache_key': getattr(self, '_layer_walk_cache_key', None),
+        }
+        try:
+            # Fresh walk for the added subtree only. steps_run is reset so
+            # the new steps (never run) are eligible; the seed matches only
+            # their triggers, so sibling agents' steps are not pulled in.
+            self.steps_run = set()
+            self.trigger_steps(trigger_paths)
+        finally:
+            self.steps_run = saved['steps_run']
+            self.steps_remaining = saved['steps_remaining']
+            self.trigger_state = saved['trigger_state']
+            self.to_run = saved['to_run']
+            self._layer_walk_replay = saved['_layer_walk_replay']
+            self._layer_walk_recording = saved['_layer_walk_recording']
+            self._layer_walk_cache_key = saved['_layer_walk_cache_key']
 
     def _apply_structural_events(self, events: List[Any]) -> None:
         """Update process/step indexes from apply-emitted structural events.
@@ -2172,7 +2291,24 @@ class Composite(Process):
         # Step network only needs rebuild if step_paths changed
         current_step_paths = set(self.step_paths.keys())
         if current_step_paths != previous_step_paths:
-            self.build_step_network()
+            # Rebuild the STATIC step graph but preserve the live walk of any
+            # in-flight cascade (division is itself a Step, so this runs mid-
+            # cascade). Then prune the walk's bookkeeping of steps that no
+            # longer exist (e.g. a divided mother), so the caller's
+            # ``cycle_step_state`` never dereferences a removed step.
+            self.build_step_network(reset_walk=False)
+            removed = previous_step_paths - current_step_paths
+            if removed:
+                if hasattr(self, 'steps_run'):
+                    self.steps_run -= removed
+                if hasattr(self, 'steps_remaining'):
+                    self.steps_remaining -= removed
+                if getattr(self, 'to_run', None):
+                    self.to_run = [s for s in self.to_run if s not in removed]
+                if getattr(self, 'trigger_state', None):
+                    for node_key, waiting in list(self.trigger_state.items()):
+                        if isinstance(waiting, set):
+                            waiting -= removed
 
         # Sync front buffer: drop entries for paths no longer present
         all_paths = set(self.process_paths.keys()) | current_step_paths
@@ -2560,7 +2696,7 @@ class Composite(Process):
     # Step Network Management
     # =======================
 
-    def build_step_network(self) -> None:
+    def build_step_network(self, reset_walk: bool = True) -> None:
         """
         Construct the internal dependency network for all registered steps.
 
@@ -2570,6 +2706,19 @@ class Composite(Process):
         - Building a graph of data dependencies between steps
         - Initializing tracking structures for trigger state and pending steps
         - Populating the `self.to_run` queue with steps ready to execute
+
+        ``reset_walk`` (default True) controls the dynamic walk state. At
+        construction — and any time the whole network should run fresh — it
+        is True: ``steps_run`` is cleared and ``reset_step_state`` /
+        ``cycle_step_state`` seed ``self.to_run`` with the first runnable
+        layer. On a MID-RUN structural rebuild (``_apply_structural_events``)
+        it is False: only the static structure (triggers + dependency graph)
+        is rebuilt, and the live walk bookkeeping of an in-flight cascade
+        (``steps_run`` / ``steps_remaining`` / ``trigger_state`` / ``to_run``)
+        is left untouched. Resetting it there re-ran already-run sibling
+        steps and consumed the first layer out from under the caller's own
+        ``cycle_step_state``; newly-added steps are instead fired explicitly
+        by ``_fire_added_subtree_steps``.
         """
         self.step_triggers: Dict[Tuple[str, ...], List[Union[str, Tuple[str, ...]]]] = {}
         self.star_triggers: Dict[Tuple[str, ...], List[Union[str, Tuple[str, ...]]]] = {}
@@ -2584,8 +2733,11 @@ class Composite(Process):
             if "*" in trigger_path:
                 self.star_triggers[trigger_path] = self.step_triggers[trigger_path]
 
-        # Track which steps have already executed in the current cycle
-        self.steps_run: Set[Union[str, Tuple[str, ...]]] = set()
+        # Track which steps have already executed in the current cycle.
+        # Preserve it on a mid-run structural rebuild so an in-flight
+        # cascade's progress is not lost.
+        if reset_walk or not hasattr(self, 'steps_run'):
+            self.steps_run: Set[Union[str, Tuple[str, ...]]] = set()
 
         # Build the step execution dependency graph
         self.step_dependencies, self.node_dependencies = build_step_network(self.step_paths)
@@ -2638,6 +2790,12 @@ class Composite(Process):
                     stacklevel=2)
             else:
                 raise ValueError(message)
+
+        if not reset_walk:
+            # Mid-run structural rebuild: static graph is refreshed above;
+            # leave the live walk (steps_remaining/trigger_state/to_run)
+            # alone so the caller's in-flight cascade is undisturbed.
+            return
 
         # Initialize trigger fulfillment state and steps remaining
         self.reset_step_state(self.step_paths)
@@ -4028,6 +4186,8 @@ class Composite(Process):
             # only (instantiating new daughter processes) instead of
             # re-walking the entire schema — full realize scales O(N)
             # per division and so O(N²) over a sim with N divisions.
+            _prev_step_path_set = (set(self.step_paths.keys())
+                                   if hasattr(self, 'step_paths') else set())
             if structural_events:
                 self._realize_structural_subtrees(structural_events)
                 self._apply_structural_events(structural_events)
@@ -4043,6 +4203,24 @@ class Composite(Process):
             self._build_view_project_cache()
             if hasattr(self, 'expire_layer_walk_cache'):
                 self.expire_layer_walk_cache()
+
+            # Fire the steps of any newly-added subtree ONCE, in dependency
+            # order, like genesis. Without this a structurally ``_add``-ed
+            # agent's internal steps never run: the update that added it
+            # reports only the COARSE container path (e.g. ``('agents',)``),
+            # which matches none of the new steps' fine-grained input
+            # triggers (``('agents','new','src')``), and the genesis
+            # ``run_step_network`` that unconditionally runs every step at
+            # t=0 does not re-run for a mid-run addition. We seed
+            # ``trigger_steps`` with the added subtree's own store paths so
+            # exactly the new steps (and their intra-subtree downstream)
+            # fire; already-run sibling agents are untouched because their
+            # paths are not in the seed.
+            if structural_events:
+                new_step_paths = (set(self.step_paths.keys())
+                                  - _prev_step_path_set)
+                if new_step_paths:
+                    self._fire_added_subtree_steps(structural_events)
 
         # Expose structural-change flag so the run loop can skip the
         # redundant expire_process_paths walk on value-only ticks.
