@@ -86,8 +86,16 @@ def test_auto_uses_heap_only_when_multirate(core):
 
 
 def test_heap_avoids_wasted_reslicing(core):
-    """On a multi-rate composite the heap must slice ~once per real firing,
-    not O(P x ticks). Compare _cached_view call counts heap vs scan."""
+    """Neither scheduler may re-slice a horizon-overrun process every tick
+    (the old O(P x ticks) waste). Measured as _cached_view call counts.
+
+    Before the §3.8.6 read-at-start stash (#240) only the heap avoided this,
+    so this test asserted heap << scan. #240 populates the stash in the shared
+    run_process overrun branch, so the SCAN path now reuses it too and both
+    schedulers slice ~once per real firing (heap and scan converge to the same
+    count). The guard is therefore: heap is never worse than scan, and neither
+    blows up to the per-tick-per-process ceiling.
+    """
     def count_slices(scheduler):
         c = _timescales(core, 60, True, scheduler)
         n = [0]; orig = c._cached_view
@@ -96,8 +104,10 @@ def test_heap_avoids_wasted_reslicing(core):
         return n[0]
     heap_slices = count_slices('heap')
     scan_slices = count_slices('scan')
-    # Heap removes the wasted horizon-overrun re-slices: a large fraction fewer.
-    assert heap_slices < scan_slices / 3
+    assert heap_slices <= scan_slices
+    # 60 processes x 15 ticks = 900 is the naive re-slice-every-tick ceiling the
+    # stash removes (pre-#240 scan was ~2458); post-#240 both are ~654.
+    assert scan_slices < 60 * 15
 
 
 def test_heap_matches_scan_structural(core):
