@@ -20,9 +20,15 @@ engine applies the wrapper when it writes the update.
 
 Units are not compared.
 
-The check runs when process instances already exist but before any step runs.
-Edges added later by a structural update are not covered; call
-``find_wire_shifts(composite)`` to check a composite at any other time.
+The check runs when process instances already exist but before any step runs,
+and re-runs whenever a structural update changes the edges (a division daughter,
+an ``_add``-ed agent), so every edge the update *realizes* is covered by the
+same mode (``record`` updates ``composite.wire_shifts``; ``raise`` fails loud).
+It audits what exists: an added subtree whose edge does not instantiate mid-run
+(e.g. a deeply nested compartment the realize path leaves unrealized) has no
+producer to shift, so it is simply not yet covered — a limitation of structural
+realization, not of the check. Call ``find_wire_shifts(composite)`` to check a
+composite at any other time.
 """
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -349,10 +355,15 @@ def find_resolved_couplings(composite: Any) -> List[ResolvedCoupling]:
     return resolved
 
 
-def check_wires(composite: Any, mode: str) -> List[WireShift]:
+def check_wires(composite: Any, mode: str,
+                previous: Optional[List[WireShift]] = None) -> List[WireShift]:
     """Run the check for ``mode``: ``raise`` raises ``WireSemanticsError``
     listing every shift; ``record`` returns them and emits one ``wire.shift``
-    event each."""
+    event per shift. ``previous`` (the shifts from an earlier check on this
+    composite) suppresses re-emission of shifts already reported, so a
+    structural re-check reports only the *newly* introduced hazards rather than
+    re-warning each tick about an unchanged one; the returned list is always the
+    full current set."""
     if mode == 'off':
         return []
     shifts = find_wire_shifts(composite)
@@ -362,7 +373,10 @@ def check_wires(composite: Any, mode: str) -> List[WireShift]:
             + '\n  '.join(str(shift) for shift in shifts))
     emitter = getattr(composite, '_em', None)
     if emitter is not None:
+        already = set(previous or ())
         for shift in shifts:
+            if shift in already:
+                continue  # reported at an earlier check -> do not re-emit
             emitter.event('wire.shift', level='warning', component='wire_check',
                           path=list(shift.path), cls=shift.cls, port=shift.port,
                           store=list(shift.store), declared=shift.declared,
