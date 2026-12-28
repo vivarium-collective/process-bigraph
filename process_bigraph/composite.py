@@ -2318,17 +2318,26 @@ class Composite(Process):
         for removed_key in set(self.front.keys()).difference(all_paths):
             self.front.pop(removed_key)
 
-        # Phase 4: re-audit the wiring when a structural update changed the
-        # edges, so a coupling shift introduced by an added subtree (a division
-        # daughter, an ``_add``-ed agent) is caught by the same check as the
-        # genesis wiring. Off by default -> zero cost. When on, refresh the edge
-        # index first — it is only (re)built at construction, not by the
-        # incremental structural path — so the check sees the new wiring; then
-        # ``record`` updates ``wire_shifts`` and emits events, ``raise`` fails
-        # loud on the newly introduced shift.
-        if getattr(self, '_wire_check_mode', 'off') != 'off':
-            self.edge_paths = {**self.process_paths, **self.step_paths}
-            self.wire_shifts = check_wires(self, self._wire_check_mode)
+    def _recheck_wires_after_structural(self) -> None:
+        """Re-audit the wiring after a structural update changed the edges, so a
+        coupling shift introduced by an added/realized edge (a division daughter,
+        an ``_add``-ed agent) is caught by the same check as the genesis wiring.
+
+        Off by default -> zero cost. When on, refresh the edge index first — it
+        is only (re)built at construction, not by either structural write path —
+        so the check sees the new wiring; then ``record`` updates ``wire_shifts``
+        and emits a ``wire.shift`` event for each *newly* introduced shift
+        (hazards already reported at the last check are not re-emitted), while
+        ``raise`` fails loud on any shift. The audit is a full re-walk, not just
+        the new edges: a structural change can promote a shared store's type
+        (e.g. a ``map`` ``_value``) and so shift a pre-existing producer, which a
+        new-edges-only check would miss. Covers both the incremental
+        (``_apply_structural_events``) and the full-realize fallback paths."""
+        if getattr(self, '_wire_check_mode', 'off') == 'off':
+            return
+        self.edge_paths = {**self.process_paths, **self.step_paths}
+        self.wire_shifts = check_wires(
+            self, self._wire_check_mode, previous=self.wire_shifts)
 
     def _build_view_project_cache(self) -> None:
         """Precompile view/project operations for each process path.
@@ -4216,6 +4225,9 @@ class Composite(Process):
                     self.schema, self.state)
                 self.find_instance_paths(self.state)
             self._build_view_project_cache()
+            # Phase 4: re-audit the new wiring (both structural write paths), so
+            # a ``raise``-mode shift aborts before the mis-wired steps run below.
+            self._recheck_wires_after_structural()
             if hasattr(self, 'expire_layer_walk_cache'):
                 self.expire_layer_walk_cache()
 

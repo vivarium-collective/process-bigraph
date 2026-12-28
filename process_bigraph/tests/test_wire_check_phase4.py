@@ -141,3 +141,44 @@ def test_clean_structural_add_is_not_flagged_in_raise_mode():
     comp.run(3.0)
     assert 'new' in comp.state['agents']
     assert comp.wire_shifts == []
+
+
+def _composite_persistent_shift(mode):
+    # a persistent top-level shift (tshared), a clean genesis cell so added
+    # subtrees realize, and an Adder that adds a clean cell mid-run.
+    return Composite({'state': {
+        'tsrc': 5.0, 'tshared': 0.0,
+        'twriter': {'_type': 'step', 'address': 'local:Writer',
+                    'inputs': {'src': ['tsrc']}, 'outputs': {'shared': ['tshared']}},
+        'tovr': {'_type': 'step', 'address': 'local:OverwriteReader',
+                 'inputs': {'shared': ['tshared']}, 'outputs': {}},
+        'agents': {'a0': _clean_cell()},
+        'adder': {'_type': 'process', 'address': 'local:Adder',
+                  'config': {'clean': True}, 'interval': 1.0,
+                  'inputs': {'agents': ['agents']}, 'outputs': {'agents': ['agents']}},
+    }, 'check_wires': mode}, core=_core())
+
+
+def test_record_mode_does_not_reemit_an_unchanged_shift():
+    # the re-check reports only NEW hazards: a persistent shift present since
+    # build is not re-emitted each time a (clean) structural update re-audits.
+    from process_bigraph import events
+
+    class _Sink:
+        def __init__(self):
+            self.events = []
+
+        def emit(self, event):
+            self.events.append(event)
+
+    sink = _Sink()
+    events.set_emitter(events.EventEmitter([sink], heartbeat_s=0))
+    try:
+        comp = _composite_persistent_shift('record')
+        comp.run(3.0)
+    finally:
+        events.set_emitter(None)
+
+    shift_events = [e for e in sink.events if e.get('event') == 'wire.shift']
+    assert len(shift_events) == 1                       # emitted at build, not re-emitted
+    assert ('tshared',) in {s.store for s in comp.wire_shifts}  # still tracked
