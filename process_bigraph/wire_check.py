@@ -20,8 +20,10 @@ engine applies the wrapper when it writes the update.
 
 Units are not compared.
 
-The check runs when process instances already exist but before any step runs.
-Edges added later by a structural update are not covered; call
+The check runs when process instances already exist but before any step runs,
+and re-runs whenever a structural update changes the edges (a division daughter,
+an ``_add``-ed agent), so edges added mid-run are covered by the same mode
+(``record`` updates ``composite.wire_shifts``; ``raise`` fails loud). Call
 ``find_wire_shifts(composite)`` to check a composite at any other time.
 """
 from dataclasses import dataclass

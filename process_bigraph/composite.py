@@ -1675,6 +1675,9 @@ class Composite(Process):
         if wire_check_mode in (None, '', 'off'):
             wire_check_mode = getattr(self.core, 'check_wires', 'off')
         wire_check_mode = validate_wire_check_mode(wire_check_mode)
+        # Retained so a structural update can re-run the wiring check on the new
+        # edges (Phase 4), with the mode the composite was built with.
+        self._wire_check_mode = wire_check_mode
         self._parallel_processes = bool(self.config.get('parallel_processes', False))
         self._parallel_workers = self.config.get('parallel_workers')
         self._step_executor = None  # lazy: created on first run_steps need
@@ -2314,6 +2317,18 @@ class Composite(Process):
         all_paths = set(self.process_paths.keys()) | current_step_paths
         for removed_key in set(self.front.keys()).difference(all_paths):
             self.front.pop(removed_key)
+
+        # Phase 4: re-audit the wiring when a structural update changed the
+        # edges, so a coupling shift introduced by an added subtree (a division
+        # daughter, an ``_add``-ed agent) is caught by the same check as the
+        # genesis wiring. Off by default -> zero cost. When on, refresh the edge
+        # index first — it is only (re)built at construction, not by the
+        # incremental structural path — so the check sees the new wiring; then
+        # ``record`` updates ``wire_shifts`` and emits events, ``raise`` fails
+        # loud on the newly introduced shift.
+        if getattr(self, '_wire_check_mode', 'off') != 'off':
+            self.edge_paths = {**self.process_paths, **self.step_paths}
+            self.wire_shifts = check_wires(self, self._wire_check_mode)
 
     def _build_view_project_cache(self) -> None:
         """Precompile view/project operations for each process path.
