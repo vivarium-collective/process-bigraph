@@ -59,8 +59,8 @@ class WireShift:
     cls: str
     port: str                  # dotted when the difference is inside the port
     store: StorePath
-    declared: str              # how the port's own type applies an update
-    applied: str               # how the store will apply it
+    declared: Optional[str]    # how the port's own type applies an update (or units, or None)
+    applied: Optional[str]     # how the store will apply it (or units, or None)
     declared_by: Tuple[str, ...] = ()   # other ports that gave the store its type
 
     def __str__(self) -> str:
@@ -88,6 +88,20 @@ _DESCRIBE = {
     'replace': 'replaces its value with each update',
     'keep': 'is constant and ignores updates',
 }
+
+
+@dataclass(frozen=True)
+class ResolvedCoupling:
+    """A shared store whose coupling is resolved and safe: it has at least one
+    producer and no wired output shifts how its updates apply. The positive
+    complement of :class:`WireShift` — the guarantee a trust/MCP consumer reads.
+    """
+
+    store: StorePath           # the wired store
+    update_mode: Optional[str]  # how the store applies updates (coupling_of)
+    dimension: Optional[str]   # the store's declared units, or None
+    producers: int             # how many wired outputs write it
+    trust: str = 'structural'  # the type is the evidence -> structural tier
 
 
 def validate_mode(mode: Optional[str]) -> str:
@@ -280,6 +294,51 @@ def find_wire_shifts(composite: Any) -> List[WireShift]:
                 store=store + inner, declared=declared, applied=applied,
                 declared_by=tuple(label for _, label in wrapped_at.get(store, ()))))
     return shifts
+
+
+def find_resolved_couplings(composite: Any) -> List[ResolvedCoupling]:
+    """Every shared store whose coupling is resolved and safe: it has at least
+    one wired output and no output shifts how its updates apply. The positive
+    complement of :func:`find_wire_shifts` — a store is reported here or, if it
+    shifts, by ``find_wire_shifts``, never both. Reads the live wiring and never
+    changes it. Empty when the coupling kernel is absent (an older
+    bigraph-schema), since the store's mode and units come from it."""
+    if coupling_of is None:
+        return []
+    core = composite.core
+    producers: Dict[StorePath, int] = {}
+    shifted: set = set()
+    for edge_path, node in composite.edge_paths.items():
+        if not isinstance(node, dict):
+            continue
+        edge_path = tuple(edge_path)
+        ports = _edge_ports(node, 'outputs', core)
+        for port, schema, store in _iter_wires(ports, node.get('outputs'), edge_path[:-1]):
+            producers[store] = producers.get(store, 0) + 1
+            try:
+                store_schema, _ = core.traverse(
+                    composite.schema, composite.state, list(store))
+            except Exception:  # noqa: BLE001 - unreadable store is not guaranteed
+                shifted.add(store)
+                continue
+            for _ in iter_shifts(schema, store_schema):
+                shifted.add(store)
+                break
+
+    resolved = []
+    for store, count in sorted(producers.items()):
+        if store in shifted:
+            continue
+        try:
+            store_schema, _ = core.traverse(
+                composite.schema, composite.state, list(store))
+        except Exception:  # noqa: BLE001 - defensive; shifted already caught these
+            continue
+        coupling = coupling_of(store_schema)
+        resolved.append(ResolvedCoupling(
+            store=store, update_mode=coupling.update_mode,
+            dimension=coupling.dimension, producers=count))
+    return resolved
 
 
 def check_wires(composite: Any, mode: str) -> List[WireShift]:

@@ -378,6 +378,11 @@ class CompositeContract:
       inputs, and invariants asserted but not preserved.
     - ``cost``: the rolled-up performance profile (summed per-step cost, AND-ed flags,
       per-edge ``terms``); empty when no edge declares a cost. See :func:`_sum_cost`.
+    - ``coupling``: the positive coupling guarantees — one
+      :class:`process_bigraph.wire_check.ResolvedCoupling` per shared store whose
+      updates all apply as declared (producer present, no shift). The complement
+      of the coupling obligations folded into ``obligations``; empty when the
+      coupling kernel is absent (an older bigraph-schema).
     """
     requires: tuple
     ensures: tuple
@@ -385,6 +390,7 @@ class CompositeContract:
     invariants: tuple
     obligations: tuple
     cost: dict = field(default_factory=dict)
+    coupling: tuple = field(default_factory=tuple)
 
 
 def derive_composite_contract(composite):
@@ -459,6 +465,11 @@ def derive_composite_contract(composite):
             obligations.append({'store': store, 'expr': inv_expr,
                                 'outcome': 'invariant_not_preserved', 'severity': 'error'})
 
+    # coupling: the positive per-store guarantees (complement of the shift
+    # obligations). find_resolved_couplings carries its own kernel fallback.
+    from process_bigraph.wire_check import find_resolved_couplings
+    coupling = tuple(find_resolved_couplings(composite))
+
     return CompositeContract(
         requires=tuple(sorted(requires)),
         ensures=tuple(sorted(ensures)),
@@ -466,4 +477,5 @@ def derive_composite_contract(composite):
         invariants=tuple(sorted(invariants)),
         obligations=tuple(obligations),
         cost=_sum_cost(ext['costs'], ext['edge_count']),
+        coupling=coupling,
     )
