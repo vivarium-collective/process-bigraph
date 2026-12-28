@@ -63,11 +63,23 @@ obligations.
 
 ## Soundness
 
-Resolved ⟺ the store has a producer **and** `find_wire_shifts` yields nothing
-for it. A store that shifts is an obligation and is excluded from the
-guarantees, so the two surfaces are complementary and mutually exclusive: the
-guarantee can never claim a store that in fact mis-couples. Over-exclusion is
-safe — an unreadable store is withheld from the guarantee, not asserted.
+Resolved ⟺ the store has a producer **and** no detected shift lies on its
+root-to-leaf line. The exclusion is driven by `find_wire_shifts`'s own output,
+keyed at the **nested-leaf granularity** it uses (`store + inner`): a producer
+store is withheld if any hazard path is a prefix of it or it is a prefix of any
+hazard path. This is the subtle part. `find_wire_shifts` records a hazard at the
+nested leaf (`('y','a')`), not at the wired root (`('y',)`). A naive complement
+that excluded only the wired root would let a composite where one producer writes
+a whole container that shifts at `('y','a')` and a second writes that leaf
+directly report `('y','a')` as *both* an obligation and a guarantee — the two
+surfaces colliding on one path. Keying the exclusion at the hazard's own
+granularity (a prefix match either way) makes the surfaces genuinely disjoint:
+the guarantee can never claim a store that in fact mis-couples, nor a container
+of one. Over-exclusion is safe — an unreadable store is withheld, not asserted.
+
+(This was the one defect a fresh adversarial review found and it is fixed here;
+`tests/test_coupling_guarantee.py::test_mixed_granularity_shift_is_not_also_guaranteed`
+pins the container-vs-leaf case.)
 
 ## What's left to the builder
 

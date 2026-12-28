@@ -136,6 +136,42 @@ def test_composite_contract_coupling_is_empty_when_a_store_shifts():
     assert ('y',) not in _by_store(contract.coupling)
 
 
+def _mixed_granularity_build():
+    """P1 writes the whole container store y (additive leaf a); P2 writes the
+    leaf y.a directly as overwrite. The leaf y.a resolves to overwrite, so P1's
+    additive update is silently overwritten — a #319 shift at ('y','a'). P2
+    states its own rule at that leaf, so P2 alone yields no shift."""
+    @process(inputs={}, outputs={'y': {'a': 'float'}})
+    def _P1(state, interval):
+        return {'y': {'a': 1.0}}
+
+    @process(inputs={}, outputs={'a': 'overwrite[float]'})
+    def _P2(state, interval):
+        return {'a': 1.0}
+
+    core = allocate_core()
+    core.register_link('P1', _P1)
+    core.register_link('P2', _P2)
+    return Composite({'state': {
+        'y': {'a': 0.0},
+        'p1': {'_type': 'process', 'address': 'local:P1', 'config': {},
+               'inputs': {}, 'outputs': {'y': ['y']}},
+        'p2': {'_type': 'process', 'address': 'local:P2', 'config': {},
+               'inputs': {}, 'outputs': {'a': ['y', 'a']}},
+    }}, core=core)
+
+
+def test_mixed_granularity_shift_is_not_also_guaranteed():
+    # regression: a store that find_wire_shifts flags at a nested leaf must never
+    # be reported as resolved, even when a second producer wires that leaf
+    # directly without itself shifting. The two surfaces stay disjoint.
+    composite = _mixed_granularity_build()
+    shifted = {s.store for s in find_wire_shifts(composite)}
+    guaranteed = {r.store for r in find_resolved_couplings(composite)}
+    assert ('y', 'a') in shifted              # the hazard is detected
+    assert shifted.isdisjoint(guaranteed)     # and never also guaranteed
+
+
 def test_resolved_coupling_is_plain_serializable_data():
     # the MCP/trust surfaces read the guarantee as data -> it survives asdict
     import dataclasses

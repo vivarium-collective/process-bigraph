@@ -296,18 +296,35 @@ def find_wire_shifts(composite: Any) -> List[WireShift]:
     return shifts
 
 
+def _on_same_line(a: StorePath, b: StorePath) -> bool:
+    """True when paths ``a`` and ``b`` lie on one root-to-leaf line: one is a
+    prefix of the other (equal counts). A hazard at a nested leaf therefore
+    taints both that leaf and every container it sits in."""
+    n = min(len(a), len(b))
+    return a[:n] == b[:n]
+
+
 def find_resolved_couplings(composite: Any) -> List[ResolvedCoupling]:
     """Every shared store whose coupling is resolved and safe: it has at least
-    one wired output and no output shifts how its updates apply. The positive
-    complement of :func:`find_wire_shifts` — a store is reported here or, if it
-    shifts, by ``find_wire_shifts``, never both. Reads the live wiring and never
-    changes it. Empty when the coupling kernel is absent (an older
-    bigraph-schema), since the store's mode and units come from it."""
+    one wired output and no detected shift lies on its path. The positive
+    complement of :func:`find_wire_shifts` — a store that shift touches is
+    reported there, never here. Reads the live wiring and never changes it.
+    Empty when the coupling kernel is absent (an older bigraph-schema), since
+    the store's mode and units come from it.
+
+    The exclusion is driven by ``find_wire_shifts``'s own output, keyed at the
+    nested-leaf granularity it uses (``store + inner``), so a producer that
+    writes a whole container which shifts at an inner leaf and a second producer
+    that writes that leaf directly can never collide on one path being both an
+    obligation and a guarantee: any store on the same root-to-leaf line as a
+    hazard is withheld."""
     if coupling_of is None:
         return []
     core = composite.core
+    # Authoritative hazards, at the exact (store + inner) paths the detector uses.
+    hazards = [shift.store for shift in find_wire_shifts(composite)]
+
     producers: Dict[StorePath, int] = {}
-    shifted: set = set()
     for edge_path, node in composite.edge_paths.items():
         if not isinstance(node, dict):
             continue
@@ -315,24 +332,15 @@ def find_resolved_couplings(composite: Any) -> List[ResolvedCoupling]:
         ports = _edge_ports(node, 'outputs', core)
         for port, schema, store in _iter_wires(ports, node.get('outputs'), edge_path[:-1]):
             producers[store] = producers.get(store, 0) + 1
-            try:
-                store_schema, _ = core.traverse(
-                    composite.schema, composite.state, list(store))
-            except Exception:  # noqa: BLE001 - unreadable store is not guaranteed
-                shifted.add(store)
-                continue
-            for _ in iter_shifts(schema, store_schema):
-                shifted.add(store)
-                break
 
     resolved = []
     for store, count in sorted(producers.items()):
-        if store in shifted:
+        if any(_on_same_line(store, hazard) for hazard in hazards):
             continue
         try:
             store_schema, _ = core.traverse(
                 composite.schema, composite.state, list(store))
-        except Exception:  # noqa: BLE001 - defensive; shifted already caught these
+        except Exception:  # noqa: BLE001 - unreadable store is not guaranteed
             continue
         coupling = coupling_of(store_schema)
         resolved.append(ResolvedCoupling(
